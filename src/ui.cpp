@@ -1,0 +1,300 @@
+// watchOS-style UI: Modular face, app honeycomb, Control Center, navigation.
+// Navigation: face --swipe left / crown--> apps; face --swipe up--> Control Center;
+// app --swipe right--> apps; crown from anywhere --> face.
+#include "watch.h"
+#include "apps.h"
+
+static const uint32_t ACCENTS[] = {0xFF9F0A, 0xFF453A, 0x30D158, 0x0A84FF, 0xBF5AF2, 0xFFD60A, 0x64D2FF};
+static const int N_ACCENTS = sizeof(ACCENTS) / sizeof(ACCENTS[0]);
+lv_color_t accentColor() { return lv_color_hex(ACCENTS[cfg.accent % N_ACCENTS]); }
+
+enum View { V_FACE, V_GRID, V_CC, V_APP };
+static View view = V_FACE;
+static lv_obj_t *scrFace, *scrGrid, *scrCC;
+
+// ---------- helpers shared with apps ----------
+lv_obj_t *uiLabel(lv_obj_t *p, const lv_font_t *f, lv_color_t c, const char *txt) {
+  lv_obj_t *l = lv_label_create(p);
+  lv_obj_set_style_text_font(l, f, 0);
+  lv_obj_set_style_text_color(l, c, 0);
+  if (txt) lv_label_set_text(l, txt);
+  return l;
+}
+
+lv_obj_t *uiButton(lv_obj_t *p, const char *txt, lv_color_t bg, lv_color_t fg, int w, int h, lv_event_cb_t cb, void *ud) {
+  lv_obj_t *b = lv_button_create(p);
+  lv_obj_set_size(b, w, h);
+  lv_obj_set_style_bg_color(b, bg, 0);
+  lv_obj_set_style_radius(b, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_shadow_width(b, 0, 0);
+  lv_obj_add_flag(b, LV_OBJ_FLAG_GESTURE_BUBBLE);
+  lv_obj_t *l = uiLabel(b, &lv_font_montserrat_20, fg, txt);
+  lv_obj_center(l);
+  if (cb) lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
+  return b;
+}
+
+static void gestureCb(lv_event_t *);
+
+lv_obj_t *uiScreen() {
+  lv_obj_t *s = lv_obj_create(NULL);
+  lv_obj_set_style_bg_color(s, lv_color_black(), 0);
+  lv_obj_set_style_text_color(s, lv_color_white(), 0);
+  lv_obj_remove_flag(s, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_event_cb(s, gestureCb, LV_EVENT_GESTURE, NULL);
+  return s;
+}
+
+static void go(lv_obj_t *s, lv_screen_load_anim_t anim, View v) {
+  bool leavingApp = view == V_APP;
+  lv_screen_load_anim(s, anim, 220, 0, leavingApp);   // app screens are deleted when left
+  view = v;
+}
+
+void uiOpenApp(lv_obj_t *s) { go(s, LV_SCR_LOAD_ANIM_FADE_IN, V_APP); }
+void uiBackToGrid() { go(scrGrid, LV_SCR_LOAD_ANIM_MOVE_RIGHT, V_GRID); }
+void uiBackToFace() { go(scrFace, LV_SCR_LOAD_ANIM_FADE_IN, V_FACE); }
+
+static void gestureCb(lv_event_t *) {
+  lv_dir_t d = lv_indev_get_gesture_dir(lv_indev_active());
+  switch (view) {
+    case V_FACE:
+      if (d == LV_DIR_TOP) go(scrCC, LV_SCR_LOAD_ANIM_MOVE_TOP, V_CC);
+      else if (d == LV_DIR_LEFT) go(scrGrid, LV_SCR_LOAD_ANIM_MOVE_LEFT, V_GRID);
+      break;
+    case V_CC:
+      if (d == LV_DIR_BOTTOM) go(scrFace, LV_SCR_LOAD_ANIM_MOVE_BOTTOM, V_FACE);
+      break;
+    case V_GRID:
+      if (d == LV_DIR_RIGHT) go(scrFace, LV_SCR_LOAD_ANIM_MOVE_RIGHT, V_FACE);
+      break;
+    case V_APP:
+      if (d == LV_DIR_RIGHT) uiBackToGrid();
+      break;
+  }
+}
+
+void uiCrown() {
+  if (view == V_FACE) go(scrGrid, LV_SCR_LOAD_ANIM_FADE_IN, V_GRID);
+  else uiBackToFace();
+}
+
+// ---------- Modular face ----------
+static lv_obj_t *lblDate, *lblTime, *lblAmPm, *boxTitle, *lblBatt, *barBatt, *lblBattState;
+static lv_obj_t *arcSec, *arcDay, *arcWx, *lblSec, *lblDay, *lblWx, *capWx;
+static const char *DAYS[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
+
+static lv_obj_t *ring(lv_obj_t *scr, int cx, lv_obj_t **valueLbl, lv_obj_t **capLbl, const char *caption) {
+  lv_obj_t *a = lv_arc_create(scr);
+  lv_obj_set_size(a, 84, 84);
+  lv_obj_set_pos(a, cx - 42, 318);
+  lv_arc_set_bg_angles(a, 0, 360);
+  lv_arc_set_rotation(a, 270);
+  lv_arc_set_range(a, 0, 100);
+  lv_obj_remove_style(a, NULL, LV_PART_KNOB);
+  lv_obj_remove_flag(a, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_style_arc_width(a, 7, LV_PART_MAIN);
+  lv_obj_set_style_arc_width(a, 7, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_color(a, lv_color_hex(0x2C2C2E), LV_PART_MAIN);
+  *valueLbl = uiLabel(a, &lv_font_montserrat_20, lv_color_white(), "");
+  lv_obj_align(*valueLbl, LV_ALIGN_CENTER, 0, -4);
+  lv_obj_t *cap = uiLabel(a, &lv_font_montserrat_10, lv_color_hex(0x8E8E93), caption);
+  lv_obj_align(cap, LV_ALIGN_CENTER, 0, 16);
+  if (capLbl) *capLbl = cap;
+  return a;
+}
+
+static void applyAccent() {
+  lv_obj_set_style_text_color(lblDate, accentColor(), 0);
+  lv_obj_set_style_text_color(boxTitle, accentColor(), 0);
+  lv_obj_set_style_bg_color(barBatt, accentColor(), LV_PART_INDICATOR);
+  lv_obj_set_style_arc_color(arcSec, accentColor(), LV_PART_INDICATOR);
+}
+
+static void faceTap(lv_event_t *) {
+  cfg.accent = (cfg.accent + 1) % N_ACCENTS;
+  applyAccent();
+  cfgSave();
+}
+
+static void buildFace() {
+  scrFace = uiScreen();
+  lv_obj_add_event_cb(scrFace, faceTap, LV_EVENT_CLICKED, NULL);
+
+  lblDate = uiLabel(scrFace, &lv_font_montserrat_20, accentColor(), "");
+  lv_obj_set_pos(lblDate, 84, 80);
+  lblTime = uiLabel(scrFace, &lv_font_montserrat_48, lv_color_white(), "");
+  lv_obj_align(lblTime, LV_ALIGN_TOP_RIGHT, -80, 58);
+  lblAmPm = uiLabel(scrFace, &lv_font_montserrat_12, lv_color_hex(0x8E8E93), "");
+  lv_obj_align(lblAmPm, LV_ALIGN_TOP_RIGHT, -80, 112);
+
+  lv_obj_t *box = lv_obj_create(scrFace);
+  lv_obj_set_size(box, 330, 170);
+  lv_obj_align(box, LV_ALIGN_TOP_MID, 0, 130);
+  lv_obj_set_style_bg_color(box, lv_color_hex(0x1C1C1E), 0);
+  lv_obj_set_style_border_width(box, 0, 0);
+  lv_obj_set_style_radius(box, 26, 0);
+  lv_obj_set_style_pad_all(box, 18, 0);
+  lv_obj_remove_flag(box, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
+
+  boxTitle = uiLabel(box, &lv_font_montserrat_16, accentColor(), "BATTERY");
+  lblBatt = uiLabel(box, &lv_font_montserrat_48, lv_color_white(), "");
+  lv_obj_align(lblBatt, LV_ALIGN_TOP_LEFT, 0, 24);
+  lblBattState = uiLabel(box, &lv_font_montserrat_16, lv_color_hex(0x8E8E93), "");
+  lv_obj_align(lblBattState, LV_ALIGN_TOP_RIGHT, 0, 4);
+  barBatt = lv_bar_create(box);
+  lv_obj_set_size(barBatt, 294, 12);
+  lv_obj_align(barBatt, LV_ALIGN_BOTTOM_MID, 0, 0);
+  lv_obj_set_style_bg_color(barBatt, lv_color_hex(0x3A3A3C), LV_PART_MAIN);
+
+  arcSec = ring(scrFace, 143, &lblSec, nullptr, "SEC");
+  arcDay = ring(scrFace, 233, &lblDay, nullptr, "DAY");
+  lv_obj_set_style_arc_color(arcDay, lv_color_hex(0x64D2FF), LV_PART_INDICATOR);
+  arcWx = ring(scrFace, 323, &lblWx, &capWx, "TEMP");
+  lv_obj_set_style_arc_color(arcWx, lv_color_hex(0xFF375F), LV_PART_INDICATOR);
+  lv_arc_set_range(arcWx, -10, 40);
+
+  applyAccent();
+}
+
+static void updateFace() {
+  struct tm t;
+  if (clockNow(t)) {
+    lv_label_set_text_fmt(lblDate, "%s %d", DAYS[t.tm_wday], t.tm_mday);
+    int h = t.tm_hour;
+    if (!cfg.h24) { h = h % 12; if (h == 0) h = 12; }
+    lv_label_set_text_fmt(lblTime, "%d:%02d", h, t.tm_min);
+    lv_label_set_text(lblAmPm, cfg.h24 ? "" : (t.tm_hour < 12 ? "AM" : "PM"));
+    lv_arc_set_value(arcSec, t.tm_sec * 100 / 59);
+    lv_label_set_text_fmt(lblSec, "%02d", t.tm_sec);
+    int dayPct = (t.tm_hour * 60 + t.tm_min) * 100 / 1440;
+    lv_arc_set_value(arcDay, dayPct);
+    lv_label_set_text_fmt(lblDay, "%d%%", dayPct);
+  } else {
+    lv_label_set_text(lblTime, "--:--");
+  }
+
+  if (hw.battPresent) lv_label_set_text_fmt(lblBatt, "%d%%", hw.battPercent);
+  else lv_label_set_text(lblBatt, "USB");
+  lv_bar_set_value(barBatt, hw.battPresent ? hw.battPercent : 100, LV_ANIM_ON);
+  lv_label_set_text(lblBattState, !hw.battPresent ? "no battery" : hw.charging ? LV_SYMBOL_CHARGE " charging" : hw.usb ? "plugged in" : "");
+
+  if (net.weatherOk) {
+    int t10 = (int)lroundf(net.temp);
+    lv_arc_set_range(arcWx, -10, 40);
+    lv_arc_set_value(arcWx, t10);
+    lv_label_set_text_fmt(lblWx, "%d°", t10);
+    lv_label_set_text(capWx, "WEATHER");
+  } else {
+    lv_arc_set_range(arcWx, 20, 70);
+    lv_arc_set_value(arcWx, hw.chipTemp);
+    lv_label_set_text_fmt(lblWx, "%d°", hw.chipTemp);
+    lv_label_set_text(capWx, "CHIP");
+  }
+}
+
+// ---------- App honeycomb ----------
+struct AppDef { const char *name; const char *icon; uint32_t color; lv_obj_t *(*build)(); };
+static const AppDef APPS[] = {
+    {"Stopwatch", LV_SYMBOL_PLAY, 0xFF9F0A, appStopwatch},
+    {"Timer", LV_SYMBOL_BELL, 0xFF9F0A, appTimer},
+    {"Calculator", "+-", 0x636366, appCalculator},
+    {"Weather", LV_SYMBOL_IMAGE, 0x0A84FF, appWeather},
+    {"Flashlight", LV_SYMBOL_EYE_OPEN, 0xF2F2F7, appFlashlight},
+    {"Wi-Fi", LV_SYMBOL_WIFI, 0x30D158, appWifi},
+    {"Settings", LV_SYMBOL_SETTINGS, 0x8E8E93, appSettings},
+    {"Clock", LV_SYMBOL_HOME, 0xFF453A, nullptr},
+};
+
+static void appTap(lv_event_t *e) {
+  const AppDef *a = (const AppDef *)lv_event_get_user_data(e);
+  if (!a->build) { uiBackToFace(); return; }
+  uiOpenApp(a->build());
+}
+
+static void buildGrid() {
+  scrGrid = uiScreen();
+  const int rows[] = {3, 2, 3};
+  const int ys[] = {128, 233, 338};
+  int i = 0;
+  for (int r = 0; r < 3; r++) {
+    for (int c = 0; c < rows[r]; c++, i++) {
+      const AppDef &a = APPS[i];
+      int cx = 233 + (c - (rows[r] - 1) / 2.0f) * 108;
+      lv_color_t fg = a.color == 0xF2F2F7 ? lv_color_black() : lv_color_white();
+      lv_obj_t *b = uiButton(scrGrid, a.icon, lv_color_hex(a.color), fg, 86, 86, appTap, (void *)&a);
+      lv_obj_set_style_text_font(lv_obj_get_child(b, 0), &lv_font_montserrat_28, 0);
+      lv_obj_set_pos(b, cx - 43, ys[r] - 50);
+      lv_obj_t *l = uiLabel(scrGrid, &lv_font_montserrat_12, lv_color_hex(0x8E8E93), a.name);
+      lv_obj_set_width(l, 100);
+      lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+      lv_obj_set_pos(l, cx - 50, ys[r] + 38);
+    }
+  }
+}
+
+// ---------- Control Center ----------
+static lv_obj_t *ccBatt, *ccStatus, *ccSlider;
+
+static void ccBrightness(lv_event_t *e) {
+  cfg.brightness = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
+  hwSetBrightness(cfg.brightness);
+  if (lv_event_get_code(e) == LV_EVENT_RELEASED) cfgSave();
+}
+
+static void ccFlash(lv_event_t *) { uiOpenApp(appFlashlight()); }
+static void ccWifi(lv_event_t *) { uiOpenApp(appWifi()); }
+static void ccSync(lv_event_t *) { netRequestSync(); }
+
+static void buildCC() {
+  scrCC = uiScreen();
+  lv_obj_set_style_bg_color(scrCC, lv_color_hex(0x0B0B0C), 0);
+  ccBatt = uiLabel(scrCC, &lv_font_montserrat_28, lv_color_white(), "");
+  lv_obj_align(ccBatt, LV_ALIGN_TOP_MID, 0, 70);
+  ccStatus = uiLabel(scrCC, &lv_font_montserrat_14, lv_color_hex(0x8E8E93), "");
+  lv_obj_align(ccStatus, LV_ALIGN_TOP_MID, 0, 108);
+
+  lv_obj_t *b1 = uiButton(scrCC, LV_SYMBOL_EYE_OPEN, lv_color_hex(0x2C2C2E), lv_color_white(), 80, 80, ccFlash, nullptr);
+  lv_obj_align(b1, LV_ALIGN_CENTER, -100, -20);
+  lv_obj_t *b2 = uiButton(scrCC, LV_SYMBOL_WIFI, lv_color_hex(0x2C2C2E), lv_color_white(), 80, 80, ccWifi, nullptr);
+  lv_obj_align(b2, LV_ALIGN_CENTER, 0, -20);
+  lv_obj_t *b3 = uiButton(scrCC, LV_SYMBOL_REFRESH, lv_color_hex(0x2C2C2E), lv_color_white(), 80, 80, ccSync, nullptr);
+  lv_obj_align(b3, LV_ALIGN_CENTER, 100, -20);
+
+  lv_obj_t *sun = uiLabel(scrCC, &lv_font_montserrat_16, lv_color_hex(0x8E8E93), "Brightness");
+  lv_obj_align(sun, LV_ALIGN_CENTER, 0, 60);
+  ccSlider = lv_slider_create(scrCC);
+  lv_obj_set_size(ccSlider, 280, 28);
+  lv_obj_align(ccSlider, LV_ALIGN_CENTER, 0, 100);
+  lv_slider_set_range(ccSlider, 10, 255);
+  lv_slider_set_value(ccSlider, cfg.brightness, LV_ANIM_OFF);
+  lv_obj_set_style_bg_color(ccSlider, lv_color_hex(0x2C2C2E), LV_PART_MAIN);
+  lv_obj_set_style_bg_color(ccSlider, lv_color_white(), LV_PART_INDICATOR);
+  lv_obj_set_style_bg_opa(ccSlider, LV_OPA_TRANSP, LV_PART_KNOB);
+  lv_obj_add_event_cb(ccSlider, ccBrightness, LV_EVENT_VALUE_CHANGED, nullptr);
+  lv_obj_add_event_cb(ccSlider, ccBrightness, LV_EVENT_RELEASED, nullptr);
+
+  lv_obj_t *hint = uiLabel(scrCC, &lv_font_montserrat_12, lv_color_hex(0x48484A), LV_SYMBOL_DOWN " swipe down to close");
+  lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -60);
+}
+
+static void updateCC() {
+  if (hw.battPresent) lv_label_set_text_fmt(ccBatt, "%s %d%%", hw.charging ? LV_SYMBOL_CHARGE : LV_SYMBOL_BATTERY_FULL, hw.battPercent);
+  else lv_label_set_text(ccBatt, LV_SYMBOL_USB " USB power");
+  lv_label_set_text(ccStatus, net.status);
+}
+
+// ---------- entry points ----------
+void uiBegin() {
+  buildFace();
+  buildGrid();
+  buildCC();
+  lv_screen_load(scrFace);
+  updateFace();
+}
+
+void uiTick() {
+  if (view == V_FACE) updateFace();
+  else if (view == V_CC) updateCC();
+  appsTick();
+}
