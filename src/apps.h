@@ -17,4 +17,5 @@ lv_obj_t *appWeather();
 lv_obj_t *appFlashlight();
 lv_obj_t *appWifi();
 lv_obj_t *appSettings();
+lv_obj_t *appMotion();
 void appsTick();

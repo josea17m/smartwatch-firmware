@@ -203,7 +203,7 @@ static const AppDef APPS[] = {
     {"Flashlight", LV_SYMBOL_EYE_OPEN, 0xF2F2F7, appFlashlight},
     {"Wi-Fi", LV_SYMBOL_WIFI, 0x30D158, appWifi},
     {"Settings", LV_SYMBOL_SETTINGS, 0x8E8E93, appSettings},
-    {"Clock", LV_SYMBOL_HOME, 0xFF453A, nullptr},
+    {"Motion", LV_SYMBOL_SHUFFLE, 0xFA114F, appMotion},
 };
 
 static void appTap(lv_event_t *e) {

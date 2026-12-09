@@ -183,16 +183,9 @@ static void screenSet(bool on) {
 }
 
 static void flushCb(lv_display_t *d, const lv_area_t *a, uint8_t *px) {
-  const int32_t w = lv_area_get_width(a), h = lv_area_get_height(a);
-  constexpr int32_t CHUNK = 20;
-  static uint16_t *dma = (uint16_t *)heap_caps_malloc(W * CHUNK * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-  const uint16_t *src = (const uint16_t *)px;
+  // Render buffer is already internal DMA RAM: send it straight to the panel.
   gfx->startWrite();
-  for (int32_t y = 0; y < h; y += CHUNK) {
-    const int32_t n = min(CHUNK, h - y);
-    memcpy(dma, src + y * w, w * n * 2);
-    gfx->draw16bitRGBBitmap(a->x1, a->y1 + y, dma, w, n);
-  }
+  gfx->draw16bitRGBBitmap(a->x1, a->y1, (uint16_t *)px, lv_area_get_width(a), lv_area_get_height(a));
   gfx->endWrite();
   lv_display_flush_ready(d);
 }
@@ -236,13 +229,16 @@ void setup() {
   if (hw.touchOk) { touch.setMaxCoordinates(W, H); touch.setMirrorXY(true, true); }
   Serial.printf("[init] pmu=%d rtc=%d imu=%d touch=%d\n", hw.pmuOk, hw.rtcOk, hw.imuOk, hw.touchOk);
 
-  gfx->begin(30000000);
+  // QSPI clock: ESP32-S3 divides 80 MHz, so 30 MHz really ran at 26.7 MHz. 80 MHz = 3x bandwidth.
+  gfx->begin(80000000);
   gfx->setBrightness(cfg.brightness);
 
   lv_init();
   lv_tick_set_cb(tickCb);
-  const uint32_t bufBytes = W * 120 * sizeof(lv_color_t);
-  void *buf = heap_caps_malloc(bufBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  // Internal SRAM renders several times faster than PSRAM.
+  const uint32_t bufBytes = W * 48 * sizeof(lv_color_t);
+  void *buf = heap_caps_malloc(bufBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+  if (!buf) buf = heap_caps_malloc(bufBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   lv_display_t *disp = lv_display_create(W, H);
   lv_display_set_flush_cb(disp, flushCb);
   lv_display_set_buffers(disp, buf, NULL, bufBytes, LV_DISPLAY_RENDER_MODE_PARTIAL);

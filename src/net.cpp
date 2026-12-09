@@ -74,9 +74,13 @@ static bool getJson(const String &url, JsonDocument &doc) {
   client.setInsecure();   // public weather data only; no secrets sent
   HTTPClient http;
   http.setTimeout(8000);
+  http.useHTTP10(true);   // no chunked encoding, so the JSON can be parsed straight from the stream
   if (!http.begin(client, url)) return false;
   int code = http.GET();
-  bool ok = code == 200 && !deserializeJson(doc, http.getStream());
+  DeserializationError err = DeserializationError::Ok;
+  if (code == 200) err = deserializeJson(doc, http.getStream());
+  bool ok = code == 200 && !err;
+  Serial.printf("[net] GET %s -> %d %s\n", url.substring(0, 60).c_str(), code, err.c_str());
   http.end();
   return ok;
 }
@@ -106,9 +110,16 @@ static void doSync() {
 
   if (net.city[0] && lat == 0 && lon == 0) {
     setStatus("Finding city...");
+    // Open-Meteo only matches a bare place name: "Monterrey, Mexico" -> "Monterrey"
+    String name = net.city;
+    int comma = name.indexOf(',');
+    if (comma > 0) name = name.substring(0, comma);
+    name.trim();
     JsonDocument g;
-    if (getJson("https://geocoding-api.open-meteo.com/v1/search?count=1&name=" + urlEncode(net.city), g) &&
-        !g["results"][0].isNull()) {
+    bool found = getJson("https://geocoding-api.open-meteo.com/v1/search?count=1&name=" + urlEncode(name.c_str()), g) &&
+                 !g["results"][0].isNull();
+    Serial.printf("[net] city found: %d\n", found);
+    if (found) {
       lat = g["results"][0]["latitude"];
       lon = g["results"][0]["longitude"];
       strlcpy(net.city, g["results"][0]["name"] | net.city, sizeof(net.city));

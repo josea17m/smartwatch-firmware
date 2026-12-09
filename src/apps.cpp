@@ -476,4 +476,57 @@ lv_obj_t *appSettings() {
   return s;
 }
 
+// ================= Motion test (animation smoothness) =================
+static void animArc(void *obj, int32_t v) { lv_arc_set_value((lv_obj_t *)obj, v); }
+static void animOrbit(void *obj, int32_t deg) {
+  float r = deg * 3.14159265f / 1800.0f;   // deg is tenths of a degree
+  lv_obj_set_pos((lv_obj_t *)obj, 233 - 14 + (int)(196 * cosf(r)), 233 - 14 + (int)(196 * sinf(r)));
+}
+
+lv_obj_t *appMotion() {
+  lv_obj_t *s = uiScreen();
+  const uint32_t colors[] = {0xFA114F, 0x92E82A, 0x1EEAEF};
+  const int sizes[] = {330, 256, 182};
+  for (int i = 0; i < 3; i++) {
+    lv_obj_t *a = lv_arc_create(s);
+    lv_obj_set_size(a, sizes[i], sizes[i]);
+    lv_obj_center(a);
+    lv_arc_set_bg_angles(a, 0, 360);
+    lv_arc_set_rotation(a, 270);
+    lv_arc_set_range(a, 0, 1000);
+    lv_obj_remove_style(a, NULL, LV_PART_KNOB);
+    lv_obj_remove_flag(a, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_arc_width(a, 30, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(a, 30, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(a, true, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(a, lv_color_hex(colors[i]), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(a, lv_color_mix(lv_color_hex(colors[i]), lv_color_black(), 55), LV_PART_MAIN);
+    lv_anim_t an;
+    lv_anim_init(&an);
+    lv_anim_set_var(&an, a);
+    lv_anim_set_exec_cb(&an, animArc);
+    lv_anim_set_values(&an, 0, 1000);
+    lv_anim_set_duration(&an, 1400 + i * 250);
+    lv_anim_set_playback_duration(&an, 1400 + i * 250);
+    lv_anim_set_path_cb(&an, lv_anim_path_ease_in_out);
+    lv_anim_set_repeat_count(&an, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_start(&an);
+  }
+  lv_obj_t *dot = lv_obj_create(s);
+  lv_obj_set_size(dot, 28, 28);
+  lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_color(dot, lv_color_white(), 0);
+  lv_obj_set_style_border_width(dot, 0, 0);
+  lv_obj_remove_flag(dot, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+  lv_anim_t ad;
+  lv_anim_init(&ad);
+  lv_anim_set_var(&ad, dot);
+  lv_anim_set_exec_cb(&ad, animOrbit);
+  lv_anim_set_values(&ad, 0, 3600);
+  lv_anim_set_duration(&ad, 2000);
+  lv_anim_set_repeat_count(&ad, LV_ANIM_REPEAT_INFINITE);
+  lv_anim_start(&ad);
+  return s;   // LVGL deletes these animations together with their objects
+}
+
 void appsTick() {}
