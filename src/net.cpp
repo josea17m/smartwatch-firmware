@@ -209,7 +209,9 @@ static void startPortal() {
     scanOptions += "<option value=\"" + s + "\"" + (s == net.ssid ? " selected" : "") + ">" + s + "</option>";
   }
   WiFi.scanDelete();
-  snprintf(net.apPass, sizeof net.apPass, "%08lu", (unsigned long)(esp_random() % 100000000UL));
+  // Stable per-watch password (derived from the MAC) so it never changes under the QR code.
+  uint64_t mac = ESP.getEfuseMac();
+  snprintf(net.apPass, sizeof net.apPass, "%08lu", (unsigned long)((mac ^ (mac >> 24)) % 100000000ULL));
   WiFi.softAP("Watch-Setup", net.apPass);
   dns.start(53, "*", WiFi.softAPIP());
   if (!handlersRegistered) {
@@ -236,7 +238,7 @@ static void stopPortal() {
 
 static void netTask(void *) {
   for (;;) {
-    if (portalStartReq) { portalStartReq = false; startPortal(); }
+    if (portalStartReq) { startPortal(); portalStartReq = false; }
     if (net.portalActive) {
       dns.processNextRequest();
       server.handleClient();
@@ -269,7 +271,11 @@ void netBegin() {
 }
 
 void netRequestSync() { if (net.ssid[0]) syncReq = true; }
-void netStartPortal() { if (!net.portalActive) portalStartReq = true; }
+void netStartPortal() {
+  if (net.portalActive || portalStartReq || net.syncing) return;
+  setStatus("Starting setup...");
+  portalStartReq = true;
+}
 void netStopPortal() { portalStopReq = true; }
 
 void netForget() {
