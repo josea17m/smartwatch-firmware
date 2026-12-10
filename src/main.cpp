@@ -198,6 +198,8 @@ static void touchRead(lv_indev_t *, lv_indev_data_t *data) {
   bool down = hw.touchOk && touch.getPoint(x, y, 1) > 0;
   statTouchUs += micros() - t0;
   if (down && !screenOn) { screenSet(true); swallowTouch = true; }
+  static bool wasDown = false;
+  if (down != wasDown) { Serial.printf("[touch] %s %d,%d\n", down ? "down" : "up", down ? x[0] : 0, down ? y[0] : 0); wasDown = down; }
   if (!down) swallowTouch = false;
   if (down && !swallowTouch) {
     data->state = LV_INDEV_STATE_PRESSED;
@@ -228,7 +230,7 @@ void setup() {
   if (hw.touchOk) { touch.setMaxCoordinates(W, H); touch.setMirrorXY(true, true); }
   Serial.printf("[init] pmu=%d rtc=%d imu=%d touch=%d\n", hw.pmuOk, hw.rtcOk, hw.imuOk, hw.touchOk);
 
-  Wire.setClock(400000);   // touch/PMU/IMU reads were costing frame time at 100 kHz
+  // I2C stays at 100 kHz: at 400 kHz the touch controller stopped reporting touches.
 
   lv_init();
   lv_tick_set_cb(tickCb);
