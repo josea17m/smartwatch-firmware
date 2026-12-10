@@ -297,7 +297,7 @@ void loop() {
   if (screenOn && !keepAwake && (int32_t)(millis() - lastInteraction) > (int32_t)(cfg.screenTimeoutS * 1000UL)) screenSet(false);
 
   const uint32_t lvT0 = micros();
-  uint32_t idle = uiTransitionStep() ? 0 : lv_timer_handler();
+  uint32_t idle = (uiTransitionStep() || uiCombStep()) ? 0 : lv_timer_handler();
   statLvUs += micros() - lvT0;
   statLoops++;
   statLoopUs += micros() - loopT0;

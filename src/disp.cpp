@@ -94,6 +94,30 @@ void dispSlide(const uint16_t *oldImg, const uint16_t *newImg, int dx, int dy, i
   }
 }
 
+void dispSprites(const DispSprite *s, int n) {
+  const int W = DISP_W, H = DISP_H;
+  const int band = (int)bufLinesG;
+  int k = 0;
+  for (int y0 = 0; y0 < H; y0 += band, k ^= 1) {
+    const int nl = min(band, H - y0), y1 = y0 + nl;
+    while (dmaSent - dmaDone >= 2) { }
+    uint16_t *dst = bufs[k];
+    memset(dst, 0, W * nl * 2);
+    for (int i = 0; i < n; i++) {
+      const DispSprite &p = s[i];
+      const int ya = max<int>(p.y, y0), yb = min<int>(p.y + p.h, y1);
+      if (ya >= yb) continue;
+      const int xa = max<int>(p.x, 0), xb = min<int>(p.x + p.w, W);
+      if (xa >= xb) continue;
+      for (int y = ya; y < yb; y++)
+        memcpy(dst + (y - y0) * W + xa, p.px + (y - p.y) * p.stride + (xa - p.x), (xb - xa) * 2);
+    }
+    setWindow(0, y0, W - 1, y1 - 1);
+    dmaSent++;
+    esp_lcd_panel_io_tx_color(io, (0x32u << 24) | (0x2Cu << 8), bufs[k], W * nl * 2);
+  }
+}
+
 const uint16_t *dispShadow() { return shadow; }
 
 void dispWaitIdle() { while (dmaSent != dmaDone) { } }

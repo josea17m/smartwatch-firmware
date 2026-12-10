@@ -59,5 +59,6 @@ void uiTick();        // once per second
 void uiCrown();       // BOOT button
 void uiTimerCheck();  // called from loop
 void uiDebugCmd(char c);
-bool uiTransitionStep();   // true while a screen transition is being drawn
+bool uiTransitionStep();
+bool uiCombStep();   // true while a screen transition is being drawn
 lv_color_t accentColor();

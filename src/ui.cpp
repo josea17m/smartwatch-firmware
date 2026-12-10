@@ -418,66 +418,139 @@ static void renderSprites() {
   lv_obj_delete(tmp);
 }
 
-static void gridFisheye() {
+// Comb state. off = how far the comb is scrolled (0 = centred). While dragging or coasting the frame
+// is composed directly into DMA from the sprites (~80 fps); LVGL objects are moved only once it stops.
+static const int COMB_RANGE = 150, STEP_X = 104, STEP_Y = 92;
+static int16_t combX[sizeof(APPS) / sizeof(APPS[0])], combY[sizeof(APPS) / sizeof(APPS[0])];
+static float combOff = 0, combVel = 0;   // px, px/ms
+static bool combDrag = false, combMoved = false, combCoast = false, combDirty = false;
+static uint32_t combT = 0;
+static int32_t combPressY = 0;
+
+static int bucketFor(int cx, int cy) {
+  const float dx = cx - 233.0f, dy = cy - 233.0f;
+  const float d = sqrtf(dx * dx + dy * dy);
+  float k = d < 120 ? 1.0f : 1.0f - (d - 120) / 190.0f;
+  if (k < 0.4f) k = 0.4f;
+  const int want = (int)(88 * k);
+  for (int j = 0; j < N_SIZES; j++) if (SIZES[j] <= want) return j;
+  return N_SIZES - 1;
+}
+
+static uint32_t combFrames = 0, combStartMs = 0;
+static void combRender() {
+  combFrames++;
+  DispSprite sp[sizeof(APPS) / sizeof(APPS[0])];
+  int n = 0;
+  const int off = (int)lroundf(combOff);
   for (int i = 0; i < N_APPS; i++) {
-    lv_area_t a;
-    lv_obj_get_coords(gridIcons[i], &a);
-    const float dx = (a.x1 + a.x2) / 2.0f - 233, dy = (a.y1 + a.y2) / 2.0f - 233;
-    const float d = sqrtf(dx * dx + dy * dy);
-    float k = d < 120 ? 1.0f : 1.0f - (d - 120) / 190.0f;
-    if (k < 0.4f) k = 0.4f;
-    const int want = (int)(88 * k);
-    int bucket = N_SIZES - 1;
-    for (int j = 0; j < N_SIZES; j++) if (SIZES[j] <= want) { bucket = j; break; }
-    if (bucket != gridBucket[i] && sprites[i][bucket]) {
-      gridBucket[i] = bucket;
-      lv_image_set_src(gridIcons[i], sprites[i][bucket]);
-    }
+    const int cx = combX[i], cy = combY[i] - off;
+    if (cy < -60 || cy > 526) continue;
+    lv_draw_buf_t *b = sprites[i][bucketFor(cx, cy)];
+    if (!b) continue;
+    const int sz = b->header.w;
+    sp[n++] = {(int16_t)(cx - sz / 2), (int16_t)(cy - sz / 2), (int16_t)sz, (int16_t)b->header.h,
+               (uint16_t)(b->header.stride / 2), (const uint16_t *)b->data};
+  }
+  dispSprites(sp, n);
+  combDirty = false;
+}
+
+static void combSyncLvgl() {   // move the real (tappable) objects to where the comb stopped
+  const int off = (int)lroundf(combOff);
+  for (int i = 0; i < N_APPS; i++) {
+    const int cy = combY[i] - off;
+    lv_obj_set_pos(gridIcons[i], combX[i] - 48, cy - 48);
+    const int bk = bucketFor(combX[i], cy);
+    if (bk != gridBucket[i] && sprites[i][bk]) { gridBucket[i] = bk; lv_image_set_src(gridIcons[i], sprites[i][bk]); }
+  }
+  dispWaitIdle();
+  lv_obj_invalidate(scrGrid);   // one LVGL frame so the shadow framebuffer matches the panel again
+  gridSnapValid = false;
+}
+
+static void combPress(lv_event_t *e) {
+  const lv_event_code_t c = lv_event_get_code(e);
+  lv_point_t p;
+  lv_indev_get_point(lv_indev_active(), &p);
+  if (c == LV_EVENT_PRESSED) {
+    combCoast = false; combMoved = false; combDrag = true; combVel = 0;
+    combPressY = p.y; combT = millis();
+  } else if (c == LV_EVENT_PRESSING && combDrag) {
+    lv_point_t v;
+    lv_indev_get_vect(lv_indev_active(), &v);
+    if (!combMoved && abs(p.y - combPressY) > 10) combMoved = true;
+    if (!combMoved || v.y == 0) return;
+    float dy = -v.y;
+    if (combOff < -COMB_RANGE || combOff > COMB_RANGE) dy *= 0.4f;   // rubber band past the ends
+    combOff += dy;
+    const uint32_t now = millis(), dt = max<uint32_t>(1, now - combT);
+    combVel = 0.6f * combVel + 0.4f * (dy / dt);
+    combT = now;
+    combDirty = true;
+  } else if (c == LV_EVENT_RELEASED || c == LV_EVENT_PRESS_LOST) {
+    combDrag = false;
+    if (combMoved) { combCoast = true; combT = millis(); }
   }
 }
 
-static bool fisheyeOn = true;
-static void gridScroll(lv_event_t *e) {
-  if (fisheyeOn) gridFisheye();
-  if (lv_event_get_code(e) == LV_EVENT_SCROLL_END) gridSnapValid = false;   // re-snapshot at new position
+bool uiCombStep() {   // called from the main loop; true while the comb owns the panel
+  if (view != V_GRID) return false;
+  if (combDrag) {
+    if (combDirty) combRender();
+    return false;   // keep LVGL running so it keeps delivering touch moves
+  }
+  if (!combCoast) return false;
+  const uint32_t now = millis();
+  const float dt = (float)max<uint32_t>(1, now - combT);
+  combT = now;
+  combOff += combVel * dt;
+  combVel *= powf(0.995f, dt);   // friction
+  const float lim = combOff < -COMB_RANGE ? -COMB_RANGE : combOff > COMB_RANGE ? COMB_RANGE : combOff;
+  if (lim != combOff) {          // spring back inside the range
+    combVel *= powf(0.9f, dt);
+    combOff += (lim - combOff) * min(1.0f, dt * 0.015f);
+  }
+  combRender();
+  if (fabsf(combVel) < 0.02f && fabsf(lim - combOff) < 0.5f) {
+    combOff = lim;
+    combCoast = false;
+    Serial.printf("[comb] %lu frames in %lums = %lu fps\n", (unsigned long)combFrames, (unsigned long)(now - combStartMs), (unsigned long)(combFrames * 1000 / max<uint32_t>(1, now - combStartMs)));
+    combRender();
+    combSyncLvgl();
+  }
+  return true;
+}
+
+static void appTapComb(lv_event_t *e) {
+  if (combMoved) return;   // the touch was a drag, not a tap
+  appTap(e);
 }
 
 static void buildGrid() {
   renderSprites();
   scrGrid = uiScreen();
-  const int PAD = 150;   // extra room so the comb can be dragged up/down
-  lv_obj_add_flag(scrGrid, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_set_scroll_dir(scrGrid, LV_DIR_VER);
-  lv_obj_set_scrollbar_mode(scrGrid, LV_SCROLLBAR_MODE_OFF);
+  lv_obj_remove_flag(scrGrid, LV_OBJ_FLAG_SCROLLABLE);
   const int rows[] = {3, 2, 3};
-  const int stepX = 104, stepY = 92;
   int i = 0;
   for (int r = 0; r < 3; r++) {
     for (int c = 0; c < rows[r] && i < N_APPS; c++, i++) {
-      const AppDef &a = APPS[i];
-      const int cx = 233 + (int)((c - (rows[r] - 1) / 2.0f) * stepX);
-      const int cy = PAD + 233 + (r - 1) * stepY;
+      combX[i] = 233 + (int)((c - (rows[r] - 1) / 2.0f) * STEP_X);
+      combY[i] = 233 + (r - 1) * STEP_Y;
       lv_obj_t *img = lv_image_create(scrGrid);   // 96x96 slot, sprite centred inside
       lv_obj_set_size(img, 96, 96);
-      lv_obj_set_pos(img, cx - 48, cy - 48);
       lv_image_set_inner_align(img, LV_IMAGE_ALIGN_CENTER);
-      lv_obj_add_flag(img, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_GESTURE_BUBBLE | LV_OBJ_FLAG_SCROLL_CHAIN));
-      lv_obj_set_style_image_recolor(img, lv_color_white(), LV_STATE_PRESSED);
-      lv_obj_set_style_image_recolor_opa(img, LV_OPA_30, LV_STATE_PRESSED);
-      lv_obj_add_event_cb(img, appTap, LV_EVENT_CLICKED, (void *)&a);
+      lv_obj_add_flag(img, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_GESTURE_BUBBLE | LV_OBJ_FLAG_EVENT_BUBBLE));
+      lv_obj_add_event_cb(img, appTapComb, LV_EVENT_CLICKED, (void *)&APPS[i]);
       gridIcons[i] = img;
       gridBucket[i] = -1;
     }
   }
-  lv_obj_t *spacer = lv_obj_create(scrGrid);   // defines the scrollable height
-  lv_obj_remove_style_all(spacer);
-  lv_obj_set_size(spacer, 1, 1);
-  lv_obj_set_pos(spacer, 0, 466 + 2 * PAD - 1);
-  lv_obj_add_event_cb(scrGrid, gridScroll, LV_EVENT_SCROLL, nullptr);
-  lv_obj_add_event_cb(scrGrid, gridScroll, LV_EVENT_SCROLL_END, nullptr);
-  lv_obj_update_layout(scrGrid);
-  lv_obj_scroll_to_y(scrGrid, PAD, LV_ANIM_OFF);
-  gridFisheye();
+  lv_obj_add_event_cb(scrGrid, combPress, LV_EVENT_PRESSED, nullptr);
+  lv_obj_add_event_cb(scrGrid, combPress, LV_EVENT_PRESSING, nullptr);
+  lv_obj_add_event_cb(scrGrid, combPress, LV_EVENT_RELEASED, nullptr);
+  lv_obj_add_event_cb(scrGrid, combPress, LV_EVENT_PRESS_LOST, nullptr);
+  combSyncLvgl();
 }
 
 // ---------- Control Center ----------
@@ -556,9 +629,8 @@ void uiDebugCmd(char c) {
     case 'w': uiOpenApp(appWeather()); break;
     case 't': uiOpenApp(appTimer()); break;
     case 'p': uiOpenApp(appStopwatch()); break;
-    case 'x': fisheyeOn = !fisheyeOn; break;
-    case 'v': lv_obj_scroll_by(scrGrid, 0, 120, LV_ANIM_ON); break;   // scroll benchmark
-    case 'V': lv_obj_scroll_by(scrGrid, 0, -120, LV_ANIM_ON); break;
+    case 'v': combFrames = 0; combStartMs = millis(); combVel = 1.2f; combCoast = true; combT = millis(); break;   // scroll benchmark (fling)
+    case 'V': combFrames = 0; combStartMs = millis(); combVel = -1.2f; combCoast = true; combT = millis(); break;
     case 'r': lv_obj_invalidate(lv_screen_active()); break;   // full redraw benchmark
     case 'b': { lv_obj_t *b = uiScreen(); lv_screen_load(b); view = V_APP; break; }   // blank screen
   }
