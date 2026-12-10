@@ -192,7 +192,9 @@ static lv_obj_t *ring(lv_obj_t *scr, int cx, lv_obj_t **valueLbl, lv_obj_t **cap
   return a;
 }
 
+static void applyAnalogAccent();
 static void applyAccent() {
+  applyAnalogAccent();
   lv_obj_set_style_text_color(lblDate, accentColor(), 0);
   lv_obj_set_style_text_color(boxTitle, accentColor(), 0);
   lv_obj_set_style_bg_color(barBatt, accentColor(), LV_PART_INDICATOR);
@@ -207,7 +209,7 @@ static void faceTap(lv_event_t *) {
 
 static void buildFace() {
   scrFace = uiScreen();
-  lv_obj_add_event_cb(scrFace, faceTap, LV_EVENT_CLICKED, NULL);
+  lv_obj_add_event_cb(scrFace, faceTap, LV_EVENT_SHORT_CLICKED, NULL);   // long press switches face
 
   lblDate = uiLabel(scrFace, &lv_font_montserrat_20, accentColor(), "");
   lv_obj_set_pos(lblDate, 84, 80);
@@ -245,8 +247,89 @@ static void buildFace() {
   applyAccent();
 }
 
+
+// ---------- Analog face ("Analógica pura"): only indices, slim hands, orange seconds ----------
+static lv_obj_t *anaRoot, *anaHour, *anaMin, *anaSec, *anaDate, *anaDot;
+static lv_point_precise_t ptHour[2], ptMin[2], ptSec[2];
+static lv_point_precise_t ptTicks[12][2];
+
+static void polar(lv_point_precise_t &p, float deg, float r) {
+  float a = deg * 3.14159265f / 180.0f;
+  p.x = 233 + sinf(a) * r;
+  p.y = 233 - cosf(a) * r;
+}
+
+static lv_obj_t *anaLine(lv_point_precise_t *pts, int w, lv_color_t c) {
+  lv_obj_t *l = lv_line_create(anaRoot);
+  lv_line_set_points(l, pts, 2);
+  lv_obj_set_style_line_width(l, w, 0);
+  lv_obj_set_style_line_color(l, c, 0);
+  lv_obj_set_style_line_rounded(l, true, 0);
+  lv_obj_remove_flag(l, LV_OBJ_FLAG_CLICKABLE);
+  return l;
+}
+
+static void buildAnalog() {
+  anaRoot = lv_obj_create(scrFace);
+  lv_obj_remove_style_all(anaRoot);
+  lv_obj_set_size(anaRoot, 466, 466);
+  lv_obj_remove_flag(anaRoot, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+  lv_obj_add_flag(anaRoot, LV_OBJ_FLAG_GESTURE_BUBBLE);
+  for (int i = 0; i < 12; i++) {
+    bool major = i % 3 == 0;
+    polar(ptTicks[i][0], i * 30, 214);
+    polar(ptTicks[i][1], i * 30, major ? 182 : 198);
+    anaLine(ptTicks[i], major ? 7 : 3, major ? lv_color_white() : lv_color_hex(0x6E6E73));
+  }
+  anaDate = uiLabel(anaRoot, &lv_font_montserrat_28, accentColor(), "");
+  lv_obj_align(anaDate, LV_ALIGN_CENTER, 105, 0);
+  anaHour = anaLine(ptHour, 12, lv_color_white());
+  anaMin = anaLine(ptMin, 8, lv_color_white());
+  anaSec = anaLine(ptSec, 3, accentColor());
+  anaDot = lv_obj_create(anaRoot);
+  lv_obj_remove_style_all(anaDot);
+  lv_obj_set_size(anaDot, 16, 16);
+  lv_obj_center(anaDot);
+  lv_obj_set_style_radius(anaDot, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_opa(anaDot, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_color(anaDot, accentColor(), 0);
+}
+
+static void updateAnalog(const struct tm &t) {
+  const float sec = t.tm_sec, min = t.tm_min + sec / 60.0f, hr = (t.tm_hour % 12) + min / 60.0f;
+  polar(ptHour[0], hr * 30, 0);   polar(ptHour[1], hr * 30, 118);
+  polar(ptMin[0], min * 6, 0);    polar(ptMin[1], min * 6, 178);
+  polar(ptSec[0], sec * 6 + 180, 34); polar(ptSec[1], sec * 6, 196);
+  lv_line_set_points(anaHour, ptHour, 2);
+  lv_line_set_points(anaMin, ptMin, 2);
+  lv_line_set_points(anaSec, ptSec, 2);
+  lv_label_set_text_fmt(anaDate, "%d", t.tm_mday);
+}
+
+static void applyFaceStyle() {
+  const bool analog = cfg.face == 0;
+  for (uint32_t i = 0; i < lv_obj_get_child_count(scrFace); i++) {
+    lv_obj_t *c = lv_obj_get_child(scrFace, i);
+    if ((c == anaRoot) == analog) lv_obj_remove_flag(c, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(c, LV_OBJ_FLAG_HIDDEN);
+  }
+}
+
+static void faceLongPress(lv_event_t *) {
+  cfg.face = cfg.face ? 0 : 1;
+  applyFaceStyle();
+  cfgSave();
+  extern void updateFaceFwd(); updateFaceFwd();
+}
+
+void updateFaceFwd();
 static void updateFace() {
   struct tm t;
+  if (cfg.face == 0) {
+    clockNow(t);
+    updateAnalog(t);
+    return;
+  }
   if (clockNow(t)) {
     lv_label_set_text_fmt(lblDate, "%s %d", DAYS[t.tm_wday], t.tm_mday);
     int h = t.tm_hour;
@@ -376,6 +459,9 @@ static void updateCC() {
 void uiBegin() {
   transInit();
   buildFace();
+  buildAnalog();
+  lv_obj_add_event_cb(scrFace, faceLongPress, LV_EVENT_LONG_PRESSED, NULL);
+  applyFaceStyle();
   buildGrid();
   buildCC();
   lv_screen_load(scrFace);
@@ -403,4 +489,13 @@ void uiTick() {
   if (view == V_FACE) updateFace();
   else if (view == V_CC) updateCC();
   appsTick();
+}
+
+void updateFaceFwd() { updateFace(); }
+
+static void applyAnalogAccent() {
+  if (!anaRoot) return;
+  lv_obj_set_style_line_color(anaSec, accentColor(), 0);
+  lv_obj_set_style_bg_color(anaDot, accentColor(), 0);
+  lv_obj_set_style_text_color(anaDate, accentColor(), 0);
 }

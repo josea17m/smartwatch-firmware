@@ -11,6 +11,7 @@ struct Settings {
   uint16_t screenTimeoutS = 15;
   bool h24 = true;
   uint8_t accent = 0;
+  uint8_t face = 0;   // 0 = analog, 1 = modular
 };
 extern Settings cfg;
 void cfgLoad();

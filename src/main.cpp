@@ -40,6 +40,7 @@ void cfgLoad() {
   cfg.screenTimeoutS = p.getUShort("tmo", 15);
   cfg.h24 = p.getBool("h24", true);
   cfg.accent = p.getUChar("acc", 0);
+  cfg.face = p.getUChar("face", 0);
   p.end();
 }
 
@@ -50,6 +51,7 @@ void cfgSave() {
   p.putUShort("tmo", cfg.screenTimeoutS);
   p.putBool("h24", cfg.h24);
   p.putUChar("acc", cfg.accent);
+  p.putUChar("face", cfg.face);
   p.end();
 }
 
