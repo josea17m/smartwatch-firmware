@@ -1,3 +1,4 @@
+#include <esp_heap_caps.h>
 // watchOS-style UI: Modular face, app honeycomb, Control Center, navigation.
 // Navigation: face --swipe left / crown--> apps; face --swipe up--> Control Center;
 // app --swipe right--> apps; crown from anywhere --> face.
@@ -410,12 +411,35 @@ static void renderSprites() {
                                  sz >= 72 ? &lv_font_montserrat_28 : sz >= 54 ? &lv_font_montserrat_20 : sz >= 34 ? &lv_font_montserrat_14 : &lv_font_montserrat_12, 0);
       lv_obj_center(b);
       lv_obj_update_layout(box);
-      sprites[i][k] = lv_snapshot_create_draw_buf(box, LV_COLOR_FORMAT_RGB565_SWAPPED);
-      if (sprites[i][k]) lv_snapshot_take_to_draw_buf(box, LV_COLOR_FORMAT_RGB565_SWAPPED, sprites[i][k]);
+      // Render with LVGL's own buffer, then move it to PSRAM: 216 small buffers would otherwise eat
+      // the internal RAM Wi-Fi needs (that crashed the watch in a boot loop).
+      // Snapshots can't render RGB565_SWAPPED directly: take RGB565 and swap to panel byte order.
+      lv_draw_buf_t *tmpBuf = lv_snapshot_create_draw_buf(box, LV_COLOR_FORMAT_RGB565);
+      if (tmpBuf && lv_snapshot_take_to_draw_buf(box, LV_COLOR_FORMAT_RGB565, tmpBuf) != LV_RESULT_OK) {
+        lv_draw_buf_destroy(tmpBuf);
+        tmpBuf = nullptr;
+      }
+      if (tmpBuf) lv_draw_sw_rgb565_swap(tmpBuf->data, tmpBuf->header.h * tmpBuf->header.stride / 2);
+      if (tmpBuf) {
+        const lv_image_header_t &h = tmpBuf->header;
+        lv_draw_buf_t *db = (lv_draw_buf_t *)heap_caps_calloc(1, sizeof(lv_draw_buf_t), MALLOC_CAP_SPIRAM);
+        void *px = heap_caps_malloc(tmpBuf->data_size, MALLOC_CAP_SPIRAM);
+        if (db && px) {
+          memcpy(px, tmpBuf->data, tmpBuf->data_size);
+          lv_draw_buf_init(db, h.w, h.h, LV_COLOR_FORMAT_RGB565_SWAPPED, h.stride, px, tmpBuf->data_size);
+          sprites[i][k] = db;
+        } else {
+          heap_caps_free(px); heap_caps_free(db);
+        }
+        lv_draw_buf_destroy(tmpBuf);
+      }
+      if (!sprites[i][k]) Serial.printf("[ui] sprite %d/%d failed (snap=%d) int=%u psram=%u\n", i, sz, tmpBuf != nullptr,
+                                        (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
       lv_obj_delete(box);
     }
   }
   lv_obj_delete(tmp);
+  Serial.printf("[ui] sprites done, internal free %u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 }
 
 // Comb state. off = how far the comb is scrolled (0 = centred). While dragging or coasting the frame
@@ -630,6 +654,7 @@ void uiDebugCmd(char c) {
     case 'm': uiOpenApp(appMotion()); break;
     case 'c': uiOpenApp(appCalculator()); break;
     case 's': uiOpenApp(appSettings()); break;
+    case 'y': netRequestSync(); break;   // force a Wi-Fi sync
     case 'w': uiOpenApp(appWeather()); break;
     case 't': uiOpenApp(appTimer()); break;
     case 'p': uiOpenApp(appStopwatch()); break;
