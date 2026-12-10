@@ -383,25 +383,101 @@ static void appTap(lv_event_t *e) {
   uiOpenApp(a->build());
 }
 
-static void buildGrid() {
-  scrGrid = uiScreen();
-  const int rows[] = {3, 2, 3};
-  const int ys[] = {128, 233, 338};
-  int i = 0;
-  for (int r = 0; r < 3; r++) {
-    for (int c = 0; c < rows[r]; c++, i++) {
-      const AppDef &a = APPS[i];
-      int cx = 233 + (c - (rows[r] - 1) / 2.0f) * 108;
-      lv_color_t fg = a.color == 0xF2F2F7 ? lv_color_black() : lv_color_white();
-      lv_obj_t *b = uiButton(scrGrid, a.icon, lv_color_hex(a.color), fg, 86, 86, appTap, (void *)&a);
-      lv_obj_set_style_text_font(lv_obj_get_child(b, 0), &lv_font_montserrat_28, 0);
-      lv_obj_set_pos(b, cx - 43, ys[r] - 50);
-      lv_obj_t *l = uiLabel(scrGrid, &lv_font_montserrat_12, lv_color_hex(0x8E8E93), a.name);
-      lv_obj_set_width(l, 100);
-      lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
-      lv_obj_set_pos(l, cx - 50, ys[r] + 38);
+// Honeycomb (watchOS style): icons shrink towards the round edge; drag up/down to move the comb.
+// Each icon is pre-rendered at several sizes into opaque RGB565 sprites (black corners on a black
+// screen), so scrolling only copies pixels instead of re-drawing anti-aliased circles and glyphs.
+static const int N_APPS = sizeof(APPS) / sizeof(APPS[0]);
+static const int SIZES[] = {88, 80, 72, 64, 56, 48, 42, 36};
+static const int N_SIZES = sizeof(SIZES) / sizeof(SIZES[0]);
+static lv_draw_buf_t *sprites[sizeof(APPS) / sizeof(APPS[0])][sizeof(SIZES) / sizeof(SIZES[0])];
+static lv_obj_t *gridIcons[sizeof(APPS) / sizeof(APPS[0])];
+static int8_t gridBucket[sizeof(APPS) / sizeof(APPS[0])];
+
+static void renderSprites() {
+  lv_obj_t *tmp = lv_obj_create(NULL);
+  lv_obj_set_style_bg_color(tmp, lv_color_black(), 0);
+  for (int i = 0; i < N_APPS; i++) {
+    for (int k = 0; k < N_SIZES; k++) {
+      const int sz = SIZES[k];
+      lv_obj_t *box = lv_obj_create(tmp);   // black square holding the round icon
+      lv_obj_remove_style_all(box);
+      lv_obj_set_size(box, sz, sz);
+      lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+      lv_obj_set_style_bg_color(box, lv_color_black(), 0);
+      lv_color_t fg = APPS[i].color == 0xF2F2F7 ? lv_color_black() : lv_color_white();
+      lv_obj_t *b = uiButton(box, APPS[i].icon, lv_color_hex(APPS[i].color), fg, sz, sz, nullptr, nullptr);
+      lv_obj_set_style_text_font(lv_obj_get_child(b, 0),
+                                 sz >= 72 ? &lv_font_montserrat_28 : sz >= 54 ? &lv_font_montserrat_20 : &lv_font_montserrat_14, 0);
+      lv_obj_center(b);
+      lv_obj_update_layout(box);
+      sprites[i][k] = lv_snapshot_create_draw_buf(box, LV_COLOR_FORMAT_RGB565_SWAPPED);
+      if (sprites[i][k]) lv_snapshot_take_to_draw_buf(box, LV_COLOR_FORMAT_RGB565_SWAPPED, sprites[i][k]);
+      lv_obj_delete(box);
     }
   }
+  lv_obj_delete(tmp);
+}
+
+static void gridFisheye() {
+  for (int i = 0; i < N_APPS; i++) {
+    lv_area_t a;
+    lv_obj_get_coords(gridIcons[i], &a);
+    const float dx = (a.x1 + a.x2) / 2.0f - 233, dy = (a.y1 + a.y2) / 2.0f - 233;
+    const float d = sqrtf(dx * dx + dy * dy);
+    float k = d < 120 ? 1.0f : 1.0f - (d - 120) / 190.0f;
+    if (k < 0.4f) k = 0.4f;
+    const int want = (int)(88 * k);
+    int bucket = N_SIZES - 1;
+    for (int j = 0; j < N_SIZES; j++) if (SIZES[j] <= want) { bucket = j; break; }
+    if (bucket != gridBucket[i] && sprites[i][bucket]) {
+      gridBucket[i] = bucket;
+      lv_image_set_src(gridIcons[i], sprites[i][bucket]);
+    }
+  }
+}
+
+static bool fisheyeOn = true;
+static void gridScroll(lv_event_t *e) {
+  if (fisheyeOn) gridFisheye();
+  if (lv_event_get_code(e) == LV_EVENT_SCROLL_END) gridSnapValid = false;   // re-snapshot at new position
+}
+
+static void buildGrid() {
+  renderSprites();
+  scrGrid = uiScreen();
+  const int PAD = 150;   // extra room so the comb can be dragged up/down
+  lv_obj_add_flag(scrGrid, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_scroll_dir(scrGrid, LV_DIR_VER);
+  lv_obj_set_scrollbar_mode(scrGrid, LV_SCROLLBAR_MODE_OFF);
+  const int rows[] = {3, 2, 3};
+  const int stepX = 104, stepY = 92;
+  int i = 0;
+  for (int r = 0; r < 3; r++) {
+    for (int c = 0; c < rows[r] && i < N_APPS; c++, i++) {
+      const AppDef &a = APPS[i];
+      const int cx = 233 + (int)((c - (rows[r] - 1) / 2.0f) * stepX);
+      const int cy = PAD + 233 + (r - 1) * stepY;
+      lv_obj_t *img = lv_image_create(scrGrid);   // 96x96 slot, sprite centred inside
+      lv_obj_set_size(img, 96, 96);
+      lv_obj_set_pos(img, cx - 48, cy - 48);
+      lv_image_set_inner_align(img, LV_IMAGE_ALIGN_CENTER);
+      lv_obj_add_flag(img, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_GESTURE_BUBBLE | LV_OBJ_FLAG_SCROLL_CHAIN));
+      lv_obj_set_style_image_recolor(img, lv_color_white(), LV_STATE_PRESSED);
+      lv_obj_set_style_image_recolor_opa(img, LV_OPA_30, LV_STATE_PRESSED);
+      lv_obj_add_event_cb(img, appTap, LV_EVENT_CLICKED, (void *)&a);
+      gridIcons[i] = img;
+      gridBucket[i] = -1;
+    }
+  }
+  lv_obj_t *spacer = lv_obj_create(scrGrid);   // defines the scrollable height
+  lv_obj_remove_style_all(spacer);
+  lv_obj_set_size(spacer, 1, 1);
+  lv_obj_set_pos(spacer, 0, 466 + 2 * PAD - 1);
+  lv_obj_add_event_cb(scrGrid, gridScroll, LV_EVENT_SCROLL, nullptr);
+  lv_obj_add_event_cb(scrGrid, gridScroll, LV_EVENT_SCROLL_END, nullptr);
+  lv_obj_update_layout(scrGrid);
+  lv_obj_scroll_to_y(scrGrid, PAD, LV_ANIM_OFF);
+  gridFisheye();
 }
 
 // ---------- Control Center ----------
@@ -480,6 +556,9 @@ void uiDebugCmd(char c) {
     case 'w': uiOpenApp(appWeather()); break;
     case 't': uiOpenApp(appTimer()); break;
     case 'p': uiOpenApp(appStopwatch()); break;
+    case 'x': fisheyeOn = !fisheyeOn; break;
+    case 'v': lv_obj_scroll_by(scrGrid, 0, 120, LV_ANIM_ON); break;   // scroll benchmark
+    case 'V': lv_obj_scroll_by(scrGrid, 0, -120, LV_ANIM_ON); break;
     case 'r': lv_obj_invalidate(lv_screen_active()); break;   // full redraw benchmark
     case 'b': { lv_obj_t *b = uiScreen(); lv_screen_load(b); view = V_APP; break; }   // blank screen
   }
