@@ -1,3 +1,4 @@
+#include <esp_heap_caps.h>
 // Hardware layer for Waveshare ESP32-S3-Touch-AMOLED-1.75 (466x466 round AMOLED).
 // Pin map and driver setup adapted from github.com/mathcampbell/Smartwatch-V5.
 #include "watch.h"
@@ -216,6 +217,9 @@ static void touchRead(lv_indev_t *, lv_indev_data_t *data) {
 static uint32_t tickCb() { return millis(); }
 
 void setup() {
+  // Internal RAM is scarce (Wi-Fi + TLS need ~90 KB of it): any plain malloc() of 512 B or more goes to
+  // PSRAM first. Code that needs internal/DMA memory asks for it explicitly with heap_caps_malloc().
+  heap_caps_malloc_extmem_enable(512);
   Serial.begin(115200);
   delay(200);
   Serial.println("[watch] boot " FW_VERSION);

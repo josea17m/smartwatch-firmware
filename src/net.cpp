@@ -1,3 +1,4 @@
+#include <esp_heap_caps.h>
 // Wi-Fi: setup portal (phone connects to the watch's own AP), periodic NTP + weather sync.
 // Wi-Fi is only switched on while syncing, to save battery.
 // Weather: Open-Meteo (no API key). Location comes from the city typed in the portal.
@@ -80,7 +81,10 @@ static bool getJson(const String &url, JsonDocument &doc) {
   DeserializationError err = DeserializationError::Ok;
   if (code == 200) err = deserializeJson(doc, http.getStream());
   bool ok = code == 200 && !err;
-  Serial.printf("[net] GET %s -> %d %s\n", url.substring(0, 60).c_str(), code, err.c_str());
+  char tlsErr[96] = "";
+  if (code < 0) client.lastError(tlsErr, sizeof tlsErr);
+  Serial.printf("[net] GET %s -> %d %s %s (int free %u, largest %u)\n", url.substring(0, 60).c_str(), code, err.c_str(), tlsErr,
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
   http.end();
   return ok;
 }

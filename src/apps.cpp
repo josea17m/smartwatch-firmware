@@ -1,8 +1,28 @@
 // Built-in apps. State that must survive leaving the app (stopwatch, timer) is global.
 #include "apps.h"
 
+// Visual language (matches the faces): pure black, one colour per app, big thin numbers (Inter),
+// round buttons with no borders, dark "pill" rows.
+LV_FONT_DECLARE(inter_thin_80);
+LV_FONT_DECLARE(inter_light_48);
+LV_FONT_DECLARE(inter_light_34);
+
 static const lv_color_t GREY = lv_color_hex(0x8E8E93);
 static const lv_color_t DARK = lv_color_hex(0x2C2C2E);
+static const lv_color_t PILL = lv_color_hex(0x1C1C1E);
+static const lv_color_t ORANGE = lv_color_hex(0xFF9F0A);
+static const lv_color_t GREEN = lv_color_hex(0x30D158);
+static const lv_color_t RED = lv_color_hex(0xFF453A);
+static const lv_color_t BLUE = lv_color_hex(0x64D2FF);
+
+static lv_color_t dim(lv_color_t c) { return lv_color_mix(c, lv_color_black(), 70); }   // tinted button bg
+
+static lv_obj_t *roundBtn(lv_obj_t *p, const char *txt, lv_color_t fg, int d, lv_event_cb_t cb, void *ud = nullptr) {
+  lv_obj_t *b = uiButton(p, txt, dim(fg), fg, d, d, cb, ud);
+  lv_obj_set_style_bg_color(b, lv_color_mix(fg, lv_color_black(), 110), LV_STATE_PRESSED);
+  lv_obj_set_style_text_font(lv_obj_get_child(b, 0), &lv_font_montserrat_16, 0);
+  return b;
+}
 
 // Per-screen refresh timer, deleted together with its screen.
 static void timerDeleteCb(lv_event_t *e) { lv_timer_delete((lv_timer_t *)lv_event_get_user_data(e)); }
@@ -22,7 +42,7 @@ static lv_obj_t *title(lv_obj_t *scr, const char *txt, lv_color_t c) {
 static bool swRunning = false;
 static uint32_t swStart = 0, swAcc = 0, swLastLap = 0;
 static int swLaps = 0;
-static lv_obj_t *swLbl, *swLapLbl, *swBtnL, *swBtnR;
+static lv_obj_t *swLbl, *swCs, *swLapLbl, *swBtnL, *swBtnR;
 
 static uint32_t swElapsed() { return swAcc + (swRunning ? millis() - swStart : 0); }
 
@@ -31,16 +51,17 @@ static void fmtMs(char *b, size_t n, uint32_t ms) {
 }
 
 static void swRefreshButtons() {
+  const lv_color_t c = swRunning ? RED : GREEN;
   lv_label_set_text(lv_obj_get_child(swBtnR, 0), swRunning ? "Stop" : "Start");
-  lv_obj_set_style_bg_color(swBtnR, swRunning ? lv_color_hex(0x5C1E1B) : lv_color_hex(0x1E4D2B), 0);
-  lv_obj_set_style_text_color(lv_obj_get_child(swBtnR, 0), swRunning ? lv_color_hex(0xFF453A) : lv_color_hex(0x30D158), 0);
+  lv_obj_set_style_bg_color(swBtnR, dim(c), 0);
+  lv_obj_set_style_text_color(lv_obj_get_child(swBtnR, 0), c, 0);
   lv_label_set_text(lv_obj_get_child(swBtnL, 0), swRunning || swElapsed() == 0 ? "Lap" : "Reset");
 }
 
 static void swTimer(lv_timer_t *) {
-  char b[16];
-  fmtMs(b, sizeof b, swElapsed());
-  lv_label_set_text(swLbl, b);
+  const uint32_t ms = swElapsed();
+  lv_label_set_text_fmt(swLbl, "%02lu:%02lu", (unsigned long)(ms / 60000), (unsigned long)(ms / 1000 % 60));
+  lv_label_set_text_fmt(swCs, ".%02lu", (unsigned long)(ms / 10 % 100));
 }
 
 static void swStartStop(lv_event_t *) {
@@ -54,7 +75,7 @@ static void swLapReset(lv_event_t *) {
     uint32_t e = swElapsed();
     char b[16], t[40];
     fmtMs(b, sizeof b, e - swLastLap);
-    snprintf(t, sizeof t, "Lap %d   %s", ++swLaps, b);
+    snprintf(t, sizeof t, "Lap %d    %s", ++swLaps, b);
     lv_label_set_text(swLapLbl, t);
     swLastLap = e;
   } else {
@@ -67,18 +88,27 @@ static void swLapReset(lv_event_t *) {
 
 lv_obj_t *appStopwatch() {
   lv_obj_t *s = uiScreen();
-  title(s, "Stopwatch", lv_color_hex(0xFF9F0A));
-  swLbl = uiLabel(s, &lv_font_montserrat_48, lv_color_white(), "");
-  lv_obj_align(swLbl, LV_ALIGN_CENTER, 0, -50);
-  swLapLbl = uiLabel(s, &lv_font_montserrat_20, GREY, "");
-  lv_obj_align(swLapLbl, LV_ALIGN_CENTER, 0, 10);
-  swBtnL = uiButton(s, "Lap", DARK, lv_color_white(), 110, 110, swLapReset, nullptr);
-  lv_obj_align(swBtnL, LV_ALIGN_CENTER, -70, 110);
-  swBtnR = uiButton(s, "Start", DARK, lv_color_white(), 110, 110, swStartStop, nullptr);
-  lv_obj_align(swBtnR, LV_ALIGN_CENTER, 70, 110);
+  title(s, "Stopwatch", ORANGE);
+  lv_obj_t *row = lv_obj_create(s);   // "01:23" thin + ".45" smaller, centred as one unit
+  lv_obj_remove_style_all(row);
+  lv_obj_set_size(row, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+  lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_END);
+  lv_obj_add_flag(row, LV_OBJ_FLAG_GESTURE_BUBBLE);
+  lv_obj_align(row, LV_ALIGN_CENTER, 0, -48);
+  swLbl = uiLabel(row, &inter_thin_80, lv_color_white(), "");
+  swCs = uiLabel(row, &inter_light_34, ORANGE, "");
+  lv_obj_set_style_pad_bottom(swCs, 12, 0);
+  swLapLbl = uiLabel(s, &lv_font_montserrat_16, GREY, "");
+  lv_obj_align(swLapLbl, LV_ALIGN_CENTER, 0, 14);
+  swBtnL = roundBtn(s, "Lap", lv_color_white(), 100, swLapReset);
+  lv_obj_set_style_bg_color(swBtnL, DARK, 0);
+  lv_obj_align(swBtnL, LV_ALIGN_CENTER, -64, 108);
+  swBtnR = roundBtn(s, "Start", GREEN, 100, swStartStop);
+  lv_obj_align(swBtnR, LV_ALIGN_CENTER, 64, 108);
   swRefreshButtons();
   swTimer(nullptr);
-  screenTimer(s, swTimer, 47);
+  screenTimer(s, swTimer, 33);
   return s;
 }
 
@@ -107,7 +137,7 @@ static void tmCancel(lv_event_t *) { tmRunning = tmPaused = tmFired = false; tmB
 static void tmPause(lv_event_t *) {
   if (tmPaused) { tmEnd = millis() + tmLeftWhenPaused; tmPaused = false; }
   else { tmLeftWhenPaused = tmLeft(); tmPaused = true; }
-  lv_label_set_text(lv_obj_get_child(tmPauseBtn, 0), tmPaused ? "Resume" : "Pause");
+  lv_label_set_text(lv_obj_get_child(tmPauseBtn, 0), tmPaused ? LV_SYMBOL_PLAY : LV_SYMBOL_PAUSE);
 }
 
 static void tmTimer(lv_timer_t *) {
@@ -118,50 +148,60 @@ static void tmTimer(lv_timer_t *) {
   lv_arc_set_value(tmArc, tmTotal ? (int32_t)(l * 1000 / tmTotal) : 0);
 }
 
+static lv_obj_t *tmOf;
+
 static void tmBuild() {
   lv_obj_clean(tmScr);
   tmArc = nullptr;
   if (tmFired) {
-    lv_obj_set_style_bg_color(tmScr, accentColor(), 0);
-    lv_obj_t *l = uiLabel(tmScr, &lv_font_montserrat_48, lv_color_black(), "Time's up");
-    lv_obj_align(l, LV_ALIGN_CENTER, 0, -40);
-    lv_obj_t *b = uiButton(tmScr, "Dismiss", lv_color_black(), lv_color_white(), 200, 70, tmCancel, nullptr);
-    lv_obj_align(b, LV_ALIGN_CENTER, 0, 70);
+    lv_obj_set_style_bg_color(tmScr, ORANGE, 0);
+    lv_obj_t *l = uiLabel(tmScr, &inter_light_48, lv_color_black(), "0:00");
+    lv_obj_align(l, LV_ALIGN_CENTER, 0, -60);
+    lv_obj_t *t = uiLabel(tmScr, &lv_font_montserrat_20, lv_color_black(), "Time's up");
+    lv_obj_align(t, LV_ALIGN_CENTER, 0, -10);
+    lv_obj_t *b = uiButton(tmScr, "Dismiss", lv_color_black(), ORANGE, 200, 64, tmCancel, nullptr);
+    lv_obj_align(b, LV_ALIGN_CENTER, 0, 80);
     return;
   }
   lv_obj_set_style_bg_color(tmScr, lv_color_black(), 0);
-  title(tmScr, "Timer", lv_color_hex(0xFF9F0A));
+  title(tmScr, "Timer", ORANGE);
   if (!tmRunning) {
     static const uintptr_t mins[] = {1, 3, 5, 10, 15, 30};
     for (int i = 0; i < 6; i++) {
       char t[8];
       snprintf(t, sizeof t, "%u", (unsigned)mins[i]);
-      lv_obj_t *b = uiButton(tmScr, t, DARK, lv_color_hex(0xFF9F0A), 96, 96, tmPreset, (void *)mins[i]);
-      lv_obj_set_style_text_font(lv_obj_get_child(b, 0), &lv_font_montserrat_28, 0);
-      lv_obj_align(b, LV_ALIGN_CENTER, (i % 3 - 1) * 108, i < 3 ? -55 : 55);
+      lv_obj_t *b = uiButton(tmScr, t, PILL, ORANGE, 98, 98, tmPreset, (void *)mins[i]);
+      lv_obj_set_style_bg_color(b, DARK, LV_STATE_PRESSED);
+      lv_obj_set_style_text_font(lv_obj_get_child(b, 0), &inter_light_34, 0);
+      lv_obj_align(b, LV_ALIGN_CENTER, (i % 3 - 1) * 110, i < 3 ? -52 : 58);
     }
     lv_obj_t *m = uiLabel(tmScr, &lv_font_montserrat_14, GREY, "minutes");
-    lv_obj_align(m, LV_ALIGN_BOTTOM_MID, 0, -62);
+    lv_obj_align(m, LV_ALIGN_BOTTOM_MID, 0, -66);
     return;
   }
-  tmArc = lv_arc_create(tmScr);
-  lv_obj_set_size(tmArc, 300, 300);
-  lv_obj_align(tmArc, LV_ALIGN_CENTER, 0, -10);
+  tmArc = lv_arc_create(tmScr);            // thin ring that empties as time runs out
+  lv_obj_set_size(tmArc, 430, 430);
+  lv_obj_center(tmArc);
   lv_arc_set_bg_angles(tmArc, 0, 360);
   lv_arc_set_rotation(tmArc, 270);
   lv_arc_set_range(tmArc, 0, 1000);
   lv_obj_remove_style(tmArc, NULL, LV_PART_KNOB);
   lv_obj_remove_flag(tmArc, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_set_style_arc_width(tmArc, 12, LV_PART_MAIN);
-  lv_obj_set_style_arc_width(tmArc, 12, LV_PART_INDICATOR);
-  lv_obj_set_style_arc_color(tmArc, DARK, LV_PART_MAIN);
-  lv_obj_set_style_arc_color(tmArc, lv_color_hex(0xFF9F0A), LV_PART_INDICATOR);
-  tmLbl = uiLabel(tmScr, &lv_font_montserrat_48, lv_color_white(), "");
-  lv_obj_align(tmLbl, LV_ALIGN_CENTER, 0, -30);
-  lv_obj_t *c = uiButton(tmScr, "Cancel", DARK, lv_color_white(), 100, 56, tmCancel, nullptr);
-  lv_obj_align(c, LV_ALIGN_CENTER, -58, 50);
-  tmPauseBtn = uiButton(tmScr, tmPaused ? "Resume" : "Pause", lv_color_hex(0x4A3000), lv_color_hex(0xFF9F0A), 100, 56, tmPause, nullptr);
-  lv_obj_align(tmPauseBtn, LV_ALIGN_CENTER, 58, 50);
+  lv_obj_set_style_arc_width(tmArc, 8, LV_PART_MAIN);
+  lv_obj_set_style_arc_width(tmArc, 8, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_rounded(tmArc, true, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_color(tmArc, dim(ORANGE), LV_PART_MAIN);
+  lv_obj_set_style_arc_color(tmArc, ORANGE, LV_PART_INDICATOR);
+  tmLbl = uiLabel(tmScr, &inter_thin_80, lv_color_white(), "");
+  lv_obj_align(tmLbl, LV_ALIGN_CENTER, 0, -40);
+  tmOf = uiLabel(tmScr, &lv_font_montserrat_16, GREY, "");
+  lv_label_set_text_fmt(tmOf, "of %lu min", (unsigned long)(tmTotal / 60000));
+  lv_obj_align(tmOf, LV_ALIGN_CENTER, 0, 14);
+  lv_obj_t *c = roundBtn(tmScr, LV_SYMBOL_CLOSE, lv_color_white(), 84, tmCancel);
+  lv_obj_set_style_bg_color(c, DARK, 0);
+  lv_obj_align(c, LV_ALIGN_CENTER, -56, 100);
+  tmPauseBtn = roundBtn(tmScr, tmPaused ? LV_SYMBOL_PLAY : LV_SYMBOL_PAUSE, ORANGE, 84, tmPause);
+  lv_obj_align(tmPauseBtn, LV_ALIGN_CENTER, 56, 100);
   tmTimer(nullptr);
 }
 
@@ -191,8 +231,14 @@ static double calcAcc = 0;
 static char calcOp = 0;
 static bool calcNew = true;
 static lv_obj_t *calcLbl;
-static const char *calcMap[] = {"C", "+/-", "%", "/", "\n", "7", "8", "9", "x", "\n", "4", "5", "6", "-", "\n",
-                                "1", "2", "3", "+", "\n", "0", ".", "=", ""};
+struct CalcKey { const char *key, *label; uint8_t kind; };   // kind: 0 digit, 1 function, 2 operator
+static const CalcKey CALC_KEYS[5][4] = {
+    {{"C", "C", 1}, {"+/-", "+/-", 1}, {"%", "%", 1}, {"/", "\xC3\xB7", 2}},
+    {{"7", "7", 0}, {"8", "8", 0}, {"9", "9", 0}, {"x", "\xC3\x97", 2}},
+    {{"4", "4", 0}, {"5", "5", 0}, {"6", "6", 0}, {"-", "\xE2\x88\x92", 2}},
+    {{"1", "1", 0}, {"2", "2", 0}, {"3", "3", 0}, {"+", "+", 2}},
+    {{"0", "0", 0}, {nullptr, nullptr, 0}, {".", ".", 0}, {"=", "=", 2}},   // "0" spans two columns
+};
 
 static void calcSet(double v) {
   if (isnan(v) || isinf(v)) strcpy(calcBuf, "Error");
@@ -210,9 +256,7 @@ static double calcApply(double a, char op, double b) {
 }
 
 static void calcPress(lv_event_t *e) {
-  lv_obj_t *bm = (lv_obj_t *)lv_event_get_target(e);
-  const char *k = lv_buttonmatrix_get_button_text(bm, lv_buttonmatrix_get_selected_button(bm));
-  if (!k) return;
+  const char *k = ((const CalcKey *)lv_event_get_user_data(e))->key;
   if (isdigit((unsigned char)k[0])) {
     if (calcNew || !strcmp(calcBuf, "0") || !strcmp(calcBuf, "Error")) { strcpy(calcBuf, k); calcNew = false; }
     else if (strlen(calcBuf) < 12) strcat(calcBuf, k);
@@ -235,31 +279,28 @@ static void calcPress(lv_event_t *e) {
     calcNew = true;
   }
   lv_label_set_text(calcLbl, calcBuf);
+  lv_obj_set_style_text_font(calcLbl, strlen(calcBuf) > 8 ? &inter_light_34 : &inter_light_48, 0);
 }
 
 lv_obj_t *appCalculator() {
   lv_obj_t *s = uiScreen();
-  calcLbl = uiLabel(s, &lv_font_montserrat_36, lv_color_white(), calcBuf);
-  lv_obj_set_width(calcLbl, 280);
+  calcLbl = uiLabel(s, &inter_light_48, lv_color_white(), calcBuf);
+  lv_obj_set_width(calcLbl, 230);
   lv_obj_set_style_text_align(calcLbl, LV_TEXT_ALIGN_RIGHT, 0);
-  lv_obj_align(calcLbl, LV_ALIGN_TOP_MID, 0, 62);
-  lv_obj_t *bm = lv_buttonmatrix_create(s);
-  lv_buttonmatrix_set_map(bm, calcMap);
-  lv_buttonmatrix_set_button_width(bm, 20, 2);   // "0" is double width
-  lv_obj_set_size(bm, 300, 290);
-  lv_obj_align(bm, LV_ALIGN_TOP_MID, 0, 112);
-  lv_obj_set_style_bg_opa(bm, LV_OPA_TRANSP, 0);
-  lv_obj_set_style_border_width(bm, 0, 0);
-  lv_obj_set_style_pad_all(bm, 0, 0);
-  lv_obj_set_style_pad_gap(bm, 8, 0);
-  lv_obj_set_style_radius(bm, LV_RADIUS_CIRCLE, LV_PART_ITEMS);
-  lv_obj_set_style_bg_color(bm, lv_color_hex(0x333335), LV_PART_ITEMS);
-  lv_obj_set_style_bg_color(bm, lv_color_hex(0x737373), LV_PART_ITEMS | LV_STATE_PRESSED);
-  lv_obj_set_style_text_color(bm, lv_color_white(), LV_PART_ITEMS);
-  lv_obj_set_style_text_font(bm, &lv_font_montserrat_20, LV_PART_ITEMS);
-  lv_obj_set_style_shadow_width(bm, 0, LV_PART_ITEMS);
-  lv_obj_add_flag(bm, LV_OBJ_FLAG_GESTURE_BUBBLE);
-  lv_obj_add_event_cb(bm, calcPress, LV_EVENT_VALUE_CHANGED, nullptr);
+  lv_obj_align(calcLbl, LV_ALIGN_TOP_MID, 0, 50);
+  const int D = 56, G = 6, X0 = 233 - (4 * D + 3 * G) / 2, Y0 = 116;
+  for (int r = 0; r < 5; r++) {
+    for (int c = 0; c < 4; c++) {
+      const CalcKey &k = CALC_KEYS[r][c];
+      if (!k.key) continue;
+      const bool wide = r == 4 && c == 0;
+      const lv_color_t bg = k.kind == 2 ? ORANGE : k.kind == 1 ? lv_color_hex(0x5A5A5E) : lv_color_hex(0x333335);
+      lv_obj_t *b = uiButton(s, k.label, bg, lv_color_white(), wide ? 2 * D + G : D, D, calcPress, (void *)&k);
+      lv_obj_set_style_bg_color(b, lv_color_mix(lv_color_white(), bg, 90), LV_STATE_PRESSED);
+      lv_obj_set_style_text_font(lv_obj_get_child(b, 0), k.kind == 1 ? &lv_font_montserrat_20 : &inter_light_34, 0);
+      lv_obj_set_pos(b, X0 + c * (D + G), Y0 + r * (D + G));
+    }
+  }
   return s;
 }
 
@@ -273,7 +314,7 @@ static void wxTimer(lv_timer_t *) {
     snprintf(b, sizeof b, "%d°", (int)lroundf(net.temp));
     lv_label_set_text(wxTemp, b);
     lv_label_set_text(wxDesc, weatherText(net.wcode));
-    snprintf(b, sizeof b, "H:%d°  L:%d°", (int)lroundf(net.tmax), (int)lroundf(net.tmin));
+    snprintf(b, sizeof b, "H %d°   L %d°", (int)lroundf(net.tmax), (int)lroundf(net.tmin));
     lv_label_set_text(wxHL, b);
   } else {
     lv_label_set_text(wxTemp, "--");
@@ -287,19 +328,18 @@ static void wxUpdate(lv_event_t *) { netRequestSync(); }
 
 lv_obj_t *appWeather() {
   lv_obj_t *s = uiScreen();
-  lv_obj_set_style_bg_color(s, lv_color_hex(0x0A2A4A), 0);
-  wxCity = uiLabel(s, &lv_font_montserrat_20, lv_color_white(), "");
-  lv_obj_align(wxCity, LV_ALIGN_TOP_MID, 0, 58);
-  wxTemp = uiLabel(s, &lv_font_montserrat_48, lv_color_white(), "");
-  lv_obj_align(wxTemp, LV_ALIGN_CENTER, 0, -70);
-  wxDesc = uiLabel(s, &lv_font_montserrat_20, lv_color_hex(0xD0E4FF), "");
-  lv_obj_align(wxDesc, LV_ALIGN_CENTER, 0, -20);
-  wxHL = uiLabel(s, &lv_font_montserrat_20, lv_color_white(), "");
-  lv_obj_align(wxHL, LV_ALIGN_CENTER, 0, 15);
-  lv_obj_t *b = uiButton(s, LV_SYMBOL_REFRESH " Update", lv_color_hex(0x1E4A7A), lv_color_white(), 190, 56, wxUpdate, nullptr);
-  lv_obj_align(b, LV_ALIGN_CENTER, 0, 85);
-  wxStatus = uiLabel(s, &lv_font_montserrat_14, lv_color_hex(0x9FB8D8), "");
-  lv_obj_align(wxStatus, LV_ALIGN_BOTTOM_MID, 0, -60);
+  wxCity = uiLabel(s, &lv_font_montserrat_16, BLUE, "");
+  lv_obj_align(wxCity, LV_ALIGN_TOP_MID, 0, 52);
+  wxTemp = uiLabel(s, &inter_thin_80, lv_color_white(), "");
+  lv_obj_align(wxTemp, LV_ALIGN_CENTER, 12, -60);   // the degree sign makes it look left-heavy
+  wxDesc = uiLabel(s, &lv_font_montserrat_20, lv_color_white(), "");
+  lv_obj_align(wxDesc, LV_ALIGN_CENTER, 0, 6);
+  wxHL = uiLabel(s, &lv_font_montserrat_16, GREY, "");
+  lv_obj_align(wxHL, LV_ALIGN_CENTER, 0, 40);
+  lv_obj_t *b = uiButton(s, LV_SYMBOL_REFRESH, PILL, BLUE, 64, 64, wxUpdate, nullptr);
+  lv_obj_align(b, LV_ALIGN_CENTER, 0, 112);
+  wxStatus = uiLabel(s, &lv_font_montserrat_12, GREY, "");
+  lv_obj_align(wxStatus, LV_ALIGN_BOTTOM_MID, 0, -48);
   wxTimer(nullptr);
   screenTimer(s, wxTimer, 500);
   return s;
@@ -314,8 +354,9 @@ lv_obj_t *appFlashlight() {
   lv_obj_set_style_bg_color(s, lv_color_white(), 0);
   lv_obj_add_event_cb(s, flTap, LV_EVENT_CLICKED, nullptr);
   lv_obj_add_event_cb(s, flDeleted, LV_EVENT_DELETE, nullptr);
-  lv_obj_t *l = uiLabel(s, &lv_font_montserrat_14, lv_color_hex(0xAAAAAA), "tap to turn off");
-  lv_obj_align(l, LV_ALIGN_BOTTOM_MID, 0, -50);
+  lv_obj_set_style_bg_color(s, lv_color_hex(0xF2F2F7), 0);
+  lv_obj_t *l = uiLabel(s, &lv_font_montserrat_14, lv_color_hex(0x8E8E93), "Tap to turn off");
+  lv_obj_center(l);
   hwKeepAwake(true);
   hwSetBrightness(255);
   return s;
@@ -359,18 +400,19 @@ static void wfBuild() {
   }
   title(wfScr, "Wi-Fi", lv_color_hex(0x30D158));
   lv_obj_t *n = uiLabel(wfScr, &lv_font_montserrat_28, lv_color_white(), net.ssid[0] ? net.ssid : "Not set up");
+  lv_obj_set_style_text_letter_space(n, 0, 0);
   lv_obj_set_width(n, 320);
   lv_obj_set_style_text_align(n, LV_TEXT_ALIGN_CENTER, 0);
   lv_label_set_long_mode(n, LV_LABEL_LONG_DOT);
   lv_obj_align(n, LV_ALIGN_CENTER, 0, -95);
   lv_obj_t *st = uiLabel(wfScr, &lv_font_montserrat_16, GREY, net.status);
   lv_obj_align(st, LV_ALIGN_CENTER, 0, -58);
-  lv_obj_t *b1 = uiButton(wfScr, net.ssid[0] ? "Change network" : "Set up Wi-Fi", lv_color_hex(0x1E4D2B), lv_color_hex(0x30D158), 260, 56, wfSetup, nullptr);
+  lv_obj_t *b1 = uiButton(wfScr, net.ssid[0] ? "Change network" : "Set up Wi-Fi", dim(GREEN), GREEN, 300, 60, wfSetup, nullptr);
   lv_obj_align(b1, LV_ALIGN_CENTER, 0, 5);
   if (net.ssid[0]) {
-    lv_obj_t *b2 = uiButton(wfScr, LV_SYMBOL_REFRESH " Sync now", DARK, lv_color_white(), 260, 56, wfSync, nullptr);
+    lv_obj_t *b2 = uiButton(wfScr, LV_SYMBOL_REFRESH "  Sync now", PILL, lv_color_white(), 300, 60, wfSync, nullptr);
     lv_obj_align(b2, LV_ALIGN_CENTER, 0, 72);
-    lv_obj_t *b3 = uiButton(wfScr, "Forget", DARK, lv_color_hex(0xFF453A), 150, 48, wfForget, nullptr);
+    lv_obj_t *b3 = uiButton(wfScr, "Forget", PILL, RED, 160, 50, wfForget, nullptr);
     lv_obj_align(b3, LV_ALIGN_CENTER, 0, 135);
   }
 }
@@ -391,22 +433,55 @@ lv_obj_t *appWifi() {
 }
 
 // ================= Settings =================
+// A list of dark pills. Tapping a pill cycles its value, like a watch: no tiny sliders.
 static const uint16_t TIMEOUTS[] = {10, 15, 30, 60};
-static const char *tmoMap[] = {"10s", "15s", "30s", "60s", ""};
+static const uint8_t LEVELS[] = {64, 128, 191, 255};   // 25/50/75/100 %
 
-static void stBrightness(lv_event_t *e) {
-  cfg.brightness = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
-  hwSetBrightness(cfg.brightness);
-  if (lv_event_get_code(e) == LV_EVENT_RELEASED) cfgSave();
+struct StRow { lv_obj_t *value; };
+static StRow stBright, stTimeoutRow;
+
+static void stShow() {
+  lv_label_set_text_fmt(stBright.value, "%d%%", (cfg.brightness * 100 + 127) / 255);
+  lv_label_set_text_fmt(stTimeoutRow.value, "%u s", (unsigned)cfg.screenTimeoutS);
 }
-static void stTimeout(lv_event_t *e) {
-  lv_obj_t *bm = (lv_obj_t *)lv_event_get_target(e);
-  cfg.screenTimeoutS = TIMEOUTS[lv_buttonmatrix_get_selected_button(bm)];
+static void stBrightness(lv_event_t *) {
+  int i = 0;
+  while (i < 4 && LEVELS[i] <= cfg.brightness) i++;
+  cfg.brightness = LEVELS[i % 4];
+  hwSetBrightness(cfg.brightness);
   cfgSave();
+  stShow();
+}
+static void stTimeout(lv_event_t *) {
+  int i = 0;
+  while (i < 4 && TIMEOUTS[i] <= cfg.screenTimeoutS) i++;
+  cfg.screenTimeoutS = TIMEOUTS[i % 4];
+  cfgSave();
+  stShow();
 }
 static void st24h(lv_event_t *e) {
   cfg.h24 = lv_obj_has_state((lv_obj_t *)lv_event_get_target(e), LV_STATE_CHECKED);
   cfgSave();
+}
+static void stWifi(lv_event_t *) { uiOpenApp(appWifi()); }
+
+static lv_obj_t *pill(lv_obj_t *p, const char *name, lv_event_cb_t cb, lv_obj_t **valueOut, const char *value = "") {
+  lv_obj_t *r = lv_button_create(p);
+  lv_obj_set_size(r, 330, 64);
+  lv_obj_set_style_radius(r, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_color(r, PILL, 0);
+  lv_obj_set_style_bg_color(r, DARK, LV_STATE_PRESSED);
+  lv_obj_set_style_shadow_width(r, 0, 0);
+  lv_obj_set_style_pad_hor(r, 26, 0);
+  lv_obj_add_flag(r, (lv_obj_flag_t)(LV_OBJ_FLAG_GESTURE_BUBBLE | LV_OBJ_FLAG_SCROLL_CHAIN));
+  lv_obj_t *n = uiLabel(r, &lv_font_montserrat_20, lv_color_white(), name);
+  lv_obj_align(n, LV_ALIGN_LEFT_MID, 0, 0);
+  if (valueOut) {
+    *valueOut = uiLabel(r, &lv_font_montserrat_20, GREY, value);
+    lv_obj_align(*valueOut, LV_ALIGN_RIGHT_MID, 0, 0);
+  }
+  if (cb) lv_obj_add_event_cb(r, cb, LV_EVENT_CLICKED, nullptr);
+  return r;
 }
 
 lv_obj_t *appSettings() {
@@ -416,63 +491,34 @@ lv_obj_t *appSettings() {
   lv_obj_set_scrollbar_mode(s, LV_SCROLLBAR_MODE_OFF);
   lv_obj_set_flex_flow(s, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_flex_align(s, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-  lv_obj_set_style_pad_top(s, 50, 0);
-  lv_obj_set_style_pad_bottom(s, 90, 0);
-  lv_obj_set_style_pad_row(s, 14, 0);
+  lv_obj_set_style_pad_top(s, 48, 0);
+  lv_obj_set_style_pad_bottom(s, 110, 0);
+  lv_obj_set_style_pad_row(s, 10, 0);
 
   uiLabel(s, &lv_font_montserrat_16, GREY, "Settings");
-
-  uiLabel(s, &lv_font_montserrat_16, lv_color_white(), "Brightness");
-  lv_obj_t *sl = lv_slider_create(s);
-  lv_obj_set_size(sl, 280, 26);
-  lv_slider_set_range(sl, 10, 255);
-  lv_slider_set_value(sl, cfg.brightness, LV_ANIM_OFF);
-  lv_obj_set_style_bg_color(sl, DARK, LV_PART_MAIN);
-  lv_obj_set_style_bg_color(sl, accentColor(), LV_PART_INDICATOR);
-  lv_obj_set_style_bg_opa(sl, LV_OPA_TRANSP, LV_PART_KNOB);
-  lv_obj_add_event_cb(sl, stBrightness, LV_EVENT_VALUE_CHANGED, nullptr);
-  lv_obj_add_event_cb(sl, stBrightness, LV_EVENT_RELEASED, nullptr);
-
-  uiLabel(s, &lv_font_montserrat_16, lv_color_white(), "Screen off after");
-  lv_obj_t *bm = lv_buttonmatrix_create(s);
-  lv_buttonmatrix_set_map(bm, tmoMap);
-  lv_buttonmatrix_set_button_ctrl_all(bm, LV_BUTTONMATRIX_CTRL_CHECKABLE);
-  lv_buttonmatrix_set_one_checked(bm, true);
-  for (int i = 0; i < 4; i++)
-    if (TIMEOUTS[i] == cfg.screenTimeoutS) lv_buttonmatrix_set_button_ctrl(bm, i, LV_BUTTONMATRIX_CTRL_CHECKED);
-  lv_obj_set_size(bm, 300, 56);
-  lv_obj_set_style_bg_opa(bm, LV_OPA_TRANSP, 0);
-  lv_obj_set_style_border_width(bm, 0, 0);
-  lv_obj_set_style_pad_all(bm, 0, 0);
-  lv_obj_set_style_radius(bm, 14, LV_PART_ITEMS);
-  lv_obj_set_style_bg_color(bm, DARK, LV_PART_ITEMS);
-  lv_obj_set_style_bg_color(bm, accentColor(), LV_PART_ITEMS | LV_STATE_CHECKED);
-  lv_obj_set_style_text_color(bm, lv_color_white(), LV_PART_ITEMS);
-  lv_obj_set_style_shadow_width(bm, 0, LV_PART_ITEMS);
-  lv_obj_add_flag(bm, LV_OBJ_FLAG_GESTURE_BUBBLE);
-  lv_obj_add_event_cb(bm, stTimeout, LV_EVENT_VALUE_CHANGED, nullptr);
-
-  lv_obj_t *row = lv_obj_create(s);
-  lv_obj_set_size(row, 300, 50);
-  lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
-  lv_obj_set_style_border_width(row, 0, 0);
-  lv_obj_set_style_pad_all(row, 0, 0);
-  lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_flag(row, LV_OBJ_FLAG_GESTURE_BUBBLE);
-  lv_obj_t *rl = uiLabel(row, &lv_font_montserrat_16, lv_color_white(), "24-hour time");
-  lv_obj_align(rl, LV_ALIGN_LEFT_MID, 0, 0);
-  lv_obj_t *sw = lv_switch_create(row);
+  pill(s, "Brightness", stBrightness, &stBright.value);
+  pill(s, "Screen off", stTimeout, &stTimeoutRow.value);
+  lv_obj_t *r = pill(s, "24-hour time", nullptr, nullptr);
+  lv_obj_remove_flag(r, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_t *sw = lv_switch_create(r);
+  lv_obj_set_size(sw, 58, 34);
   lv_obj_align(sw, LV_ALIGN_RIGHT_MID, 0, 0);
-  lv_obj_set_style_bg_color(sw, lv_color_hex(0x30D158), LV_PART_INDICATOR | LV_STATE_CHECKED);
+  lv_obj_set_style_bg_color(sw, DARK, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(sw, GREEN, LV_PART_INDICATOR | LV_STATE_CHECKED);
   if (cfg.h24) lv_obj_add_state(sw, LV_STATE_CHECKED);
   lv_obj_add_event_cb(sw, st24h, LV_EVENT_VALUE_CHANGED, nullptr);
+  lv_obj_t *wv;
+  pill(s, "Wi-Fi", stWifi, &wv, net.ssid[0] ? net.ssid : "Off");
+  lv_label_set_long_mode(wv, LV_LABEL_LONG_DOT);
+  lv_obj_set_style_max_width(wv, 150, 0);
+  stShow();
 
   char about[160];
-  snprintf(about, sizeof about,
-           "Firmware " FW_VERSION "\nBattery %s %d mV\nIMU %s  Touch %s  RTC %s",
+  snprintf(about, sizeof about, "Firmware " FW_VERSION "\nBattery %s %d mV\nIMU %s   Touch %s   RTC %s",
            hw.battPresent ? "" : "(none)", hw.battMv, hw.imuOk ? "ok" : "--", hw.touchOk ? "ok" : "--", hw.rtcOk ? "ok" : "--");
-  lv_obj_t *ab = uiLabel(s, &lv_font_montserrat_14, GREY, about);
+  lv_obj_t *ab = uiLabel(s, &lv_font_montserrat_12, GREY, about);
   lv_obj_set_style_text_align(ab, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_set_style_pad_top(ab, 12, 0);
   return s;
 }
 

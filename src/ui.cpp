@@ -656,6 +656,19 @@ void uiDebugCmd(char c) {
     case 's': uiOpenApp(appSettings()); break;
     case 'y': netRequestSync(); break;   // force a Wi-Fi sync
     case 'w': uiOpenApp(appWeather()); break;
+    case 'k': uiOpenApp(appCalculator()); break;
+    case 'l': uiOpenApp(appFlashlight()); break;
+    case 'i': uiOpenApp(appWifi()); break;
+    case 'D': {   // screenshot: raw panel-order RGB565 of the shadow framebuffer
+      const uint16_t *fb = dispShadow();
+      if (!fb) break;
+      dispWaitIdle();
+      Serial.printf("[shot] %d %d\n", 466, 466);
+      Serial.flush();
+      Serial.write((const uint8_t *)fb, 466 * 466 * 2);
+      Serial.flush();
+      break;
+    }
     case 't': uiOpenApp(appTimer()); break;
     case 'p': uiOpenApp(appStopwatch()); break;
     case 'v': combFrames = 0; combStartMs = millis(); combVel = 1.2f; combCoast = true; combT = millis(); break;   // scroll benchmark (fling)

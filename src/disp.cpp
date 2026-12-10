@@ -130,7 +130,7 @@ static void rounderCb(lv_event_t *e) {   // CO5300 needs even-aligned areas
 lv_display_t *dispBegin(uint8_t brightness) {
   // Biggest double buffer that fits in internal RAM while leaving room for Wi-Fi/TLS (~90 KB).
   size_t freeInt = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-  int bufLines = 80;
+  int bufLines = 48;   // 48 lines: frees ~60 KB of internal RAM for Wi-Fi/TLS at no measurable fps cost
   while (bufLines > 24 && (size_t)DISP_W * bufLines * 2 * 2 + 90 * 1024 > heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)) bufLines -= 8;
   const size_t bufBytes = DISP_W * bufLines * 2;
   Serial.printf("[disp] internal free %u (largest %u) -> %d lines\n",
