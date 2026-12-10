@@ -387,7 +387,7 @@ static void appTap(lv_event_t *e) {
 // Each icon is pre-rendered at several sizes into opaque RGB565 sprites (black corners on a black
 // screen), so scrolling only copies pixels instead of re-drawing anti-aliased circles and glyphs.
 static const int N_APPS = sizeof(APPS) / sizeof(APPS[0]);
-static const int SIZES[] = {88, 80, 72, 64, 56, 48, 42, 36};
+static const int SIZES[] = {88, 84, 80, 76, 72, 68, 64, 60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20};   // 4 px steps = smooth shrink
 static const int N_SIZES = sizeof(SIZES) / sizeof(SIZES[0]);
 static lv_draw_buf_t *sprites[sizeof(APPS) / sizeof(APPS[0])][sizeof(SIZES) / sizeof(SIZES[0])];
 static lv_obj_t *gridIcons[sizeof(APPS) / sizeof(APPS[0])];
@@ -407,7 +407,7 @@ static void renderSprites() {
       lv_color_t fg = APPS[i].color == 0xF2F2F7 ? lv_color_black() : lv_color_white();
       lv_obj_t *b = uiButton(box, APPS[i].icon, lv_color_hex(APPS[i].color), fg, sz, sz, nullptr, nullptr);
       lv_obj_set_style_text_font(lv_obj_get_child(b, 0),
-                                 sz >= 72 ? &lv_font_montserrat_28 : sz >= 54 ? &lv_font_montserrat_20 : &lv_font_montserrat_14, 0);
+                                 sz >= 72 ? &lv_font_montserrat_28 : sz >= 54 ? &lv_font_montserrat_20 : sz >= 34 ? &lv_font_montserrat_14 : &lv_font_montserrat_12, 0);
       lv_obj_center(b);
       lv_obj_update_layout(box);
       sprites[i][k] = lv_snapshot_create_draw_buf(box, LV_COLOR_FORMAT_RGB565_SWAPPED);
@@ -427,12 +427,12 @@ static bool combDrag = false, combMoved = false, combCoast = false, combDirty = 
 static uint32_t combT = 0;
 static int32_t combPressY = 0;
 
+// Size so the icon always stays inside the round glass: shrinks as it nears the rim, gone at the edge.
 static int bucketFor(int cx, int cy) {
   const float dx = cx - 233.0f, dy = cy - 233.0f;
   const float d = sqrtf(dx * dx + dy * dy);
-  float k = d < 120 ? 1.0f : 1.0f - (d - 120) / 190.0f;
-  if (k < 0.4f) k = 0.4f;
-  const int want = (int)(88 * k);
+  const float want = 1.6f * (228.0f - d) - 10.0f;
+  if (want < SIZES[N_SIZES - 1]) return -1;
   for (int j = 0; j < N_SIZES; j++) if (SIZES[j] <= want) return j;
   return N_SIZES - 1;
 }
@@ -446,7 +446,9 @@ static void combRender() {
   for (int i = 0; i < N_APPS; i++) {
     const int cx = combX[i], cy = combY[i] - off;
     if (cy < -60 || cy > 526) continue;
-    lv_draw_buf_t *b = sprites[i][bucketFor(cx, cy)];
+    const int bk = bucketFor(cx, cy);
+    if (bk < 0) continue;
+    lv_draw_buf_t *b = sprites[i][bk];
     if (!b) continue;
     const int sz = b->header.w;
     sp[n++] = {(int16_t)(cx - sz / 2), (int16_t)(cy - sz / 2), (int16_t)sz, (int16_t)b->header.h,
@@ -462,7 +464,9 @@ static void combSyncLvgl() {   // move the real (tappable) objects to where the 
     const int cy = combY[i] - off;
     lv_obj_set_pos(gridIcons[i], combX[i] - 48, cy - 48);
     const int bk = bucketFor(combX[i], cy);
-    if (bk != gridBucket[i] && sprites[i][bk]) { gridBucket[i] = bk; lv_image_set_src(gridIcons[i], sprites[i][bk]); }
+    if (bk < 0) lv_obj_add_flag(gridIcons[i], LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_remove_flag(gridIcons[i], LV_OBJ_FLAG_HIDDEN);
+    if (bk >= 0 && bk != gridBucket[i] && sprites[i][bk]) { gridBucket[i] = bk; lv_image_set_src(gridIcons[i], sprites[i][bk]); }
   }
   dispWaitIdle();
   lv_obj_invalidate(scrGrid);   // one LVGL frame so the shadow framebuffer matches the panel again
