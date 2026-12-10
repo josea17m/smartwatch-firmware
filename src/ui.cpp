@@ -45,28 +45,116 @@ lv_obj_t *uiScreen() {
   return s;
 }
 
-static void go(lv_obj_t *s, lv_screen_load_anim_t anim, View v) {
-  bool leavingApp = view == V_APP;
-  lv_screen_load_anim(s, anim, 220, 0, leavingApp);   // app screens are deleted when left
-  view = v;
+// ---- Transitions ----
+// Moving two live screens means re-rendering both every frame, too slow in software.
+// Instead: render source and target once into PSRAM snapshots (the static app grid is cached),
+// then let dispSlide() compose each frame straight into the DMA buffers, bypassing LVGL.
+#include "disp.h"
+static lv_draw_buf_t *snapA = nullptr, *snapB = nullptr, *snapGrid = nullptr;
+static bool gridSnapValid = false;
+uint32_t uiLastSnapUs = 0;
+
+static struct {
+  bool active = false;
+  const uint16_t *a = nullptr, *b = nullptr;
+  int dx = 0, dy = 0;
+  uint32_t start = 0, frames = 0;
+  lv_obj_t *target = nullptr, *deleteOld = nullptr;
+} tr;
+
+static void transInit() {
+  snapA = lv_draw_buf_create(466, 466, LV_COLOR_FORMAT_RGB565, 0);
+  snapB = lv_draw_buf_create(466, 466, LV_COLOR_FORMAT_RGB565, 0);
+  snapGrid = lv_draw_buf_create(466, 466, LV_COLOR_FORMAT_RGB565, 0);
+  bool ok = snapA && snapB && snapGrid && snapA->header.stride == 466 * 2;
+  Serial.printf("[ui] snapshot buffers %s\n", ok ? "ok" : "FAILED");
+  if (!ok) snapA = snapB = snapGrid = nullptr;
 }
 
-void uiOpenApp(lv_obj_t *s) { go(s, LV_SCR_LOAD_ANIM_FADE_IN, V_APP); }
-void uiBackToGrid() { go(scrGrid, LV_SCR_LOAD_ANIM_MOVE_RIGHT, V_GRID); }
-void uiBackToFace() { go(scrFace, LV_SCR_LOAD_ANIM_FADE_IN, V_FACE); }
+// Snapshot `obj` into `buf` and convert to the panel's byte order.
+static bool snap(lv_obj_t *obj, lv_draw_buf_t *buf) {
+  if (lv_snapshot_take_to_draw_buf(obj, LV_COLOR_FORMAT_RGB565_SWAPPED, buf) == LV_RESULT_OK) return true;
+  if (lv_snapshot_take_to_draw_buf(obj, LV_COLOR_FORMAT_RGB565, buf) != LV_RESULT_OK) return false;
+  lv_draw_sw_rgb565_swap(buf->data, 466 * 466);
+  return true;
+}
+
+static const uint16_t *snapOf(lv_obj_t *obj, lv_draw_buf_t *scratch, bool &ok) {
+  if (obj == scrGrid) {
+    if (!gridSnapValid) gridSnapValid = snap(scrGrid, snapGrid);
+    ok = ok && gridSnapValid;
+    return (const uint16_t *)snapGrid->data;
+  }
+  ok = ok && snap(obj, scratch);
+  return (const uint16_t *)scratch->data;
+}
+
+static void transFinish() {
+  tr.active = false;
+  lv_screen_load(tr.target);
+  if (tr.deleteOld) lv_obj_delete(tr.deleteOld);
+  tr.target = tr.deleteOld = nullptr;
+}
+
+// Called from loop() instead of lv_timer_handler() while a transition runs.
+bool uiTransitionStep() {
+  if (!tr.active) return false;
+  const uint32_t el = millis() - tr.start;
+  const float t = el >= 260 ? 1.0f : el / 260.0f;
+  const float e = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);   // ease-out cubic
+  dispSlide(tr.a, tr.b, tr.dx, tr.dy, (int)(e * 466 + 0.5f));
+  tr.frames++;
+  if (t >= 1.0f) {
+    dispWaitIdle();
+    Serial.printf("[trans] %lu frames in %lums = %lu fps, snapshots %.1fms\n", (unsigned long)tr.frames,
+                  (unsigned long)el, (unsigned long)(tr.frames * 1000 / (el ? el : 1)), uiLastSnapUs / 1000.0f);
+    transFinish();
+  }
+  return true;
+}
+
+// dx/dy: direction the new screen comes from (1,0 = from the right, 0,1 = from below)
+static void go(lv_obj_t *s, int dx, int dy, View v) {
+  if (tr.active) transFinish();            // a transition is still running: complete it now
+  lv_obj_t *old = lv_screen_active();
+  if (old == s) return;
+  const bool leavingApp = view == V_APP;
+  view = v;
+
+  const uint32_t t0 = micros();
+  lv_obj_update_layout(s);
+  bool ok = snapA != nullptr;
+  if (ok) {
+    tr.a = dispShadow() ? dispShadow() : snapOf(old, snapA, ok);   // "from" = what is on the panel now
+    tr.b = snapOf(s, snapB, ok);
+  }
+  uiLastSnapUs = micros() - t0;
+
+  tr.target = s;
+  tr.deleteOld = leavingApp ? old : nullptr;
+  if (!ok) { transFinish(); return; }       // no snapshots: switch instantly
+  tr.dx = dx; tr.dy = dy;
+  tr.start = millis();
+  tr.frames = 0;
+  tr.active = true;                        // target is loaded when the slide ends
+}
+
+void uiOpenApp(lv_obj_t *s) { go(s, 1, 0, V_APP); }
+void uiBackToGrid() { go(scrGrid, -1, 0, V_GRID); }
+void uiBackToFace() { go(scrFace, view == V_CC ? 0 : -1, view == V_CC ? -1 : 0, V_FACE); }
 
 static void gestureCb(lv_event_t *) {
   lv_dir_t d = lv_indev_get_gesture_dir(lv_indev_active());
   switch (view) {
     case V_FACE:
-      if (d == LV_DIR_TOP) go(scrCC, LV_SCR_LOAD_ANIM_MOVE_TOP, V_CC);
-      else if (d == LV_DIR_LEFT) go(scrGrid, LV_SCR_LOAD_ANIM_MOVE_LEFT, V_GRID);
+      if (d == LV_DIR_TOP) go(scrCC, 0, 1, V_CC);
+      else if (d == LV_DIR_LEFT) go(scrGrid, 1, 0, V_GRID);
       break;
     case V_CC:
-      if (d == LV_DIR_BOTTOM) go(scrFace, LV_SCR_LOAD_ANIM_MOVE_BOTTOM, V_FACE);
+      if (d == LV_DIR_BOTTOM) go(scrFace, 0, -1, V_FACE);
       break;
     case V_GRID:
-      if (d == LV_DIR_RIGHT) go(scrFace, LV_SCR_LOAD_ANIM_MOVE_RIGHT, V_FACE);
+      if (d == LV_DIR_RIGHT) go(scrFace, -1, 0, V_FACE);
       break;
     case V_APP:
       if (d == LV_DIR_RIGHT) uiBackToGrid();
@@ -75,7 +163,7 @@ static void gestureCb(lv_event_t *) {
 }
 
 void uiCrown() {
-  if (view == V_FACE) go(scrGrid, LV_SCR_LOAD_ANIM_FADE_IN, V_GRID);
+  if (view == V_FACE) go(scrGrid, 1, 0, V_GRID);
   else uiBackToFace();
 }
 
@@ -286,11 +374,29 @@ static void updateCC() {
 
 // ---------- entry points ----------
 void uiBegin() {
+  transInit();
   buildFace();
   buildGrid();
   buildCC();
   lv_screen_load(scrFace);
   updateFace();
+}
+
+// Serial debug navigation: f=face g=apps u=control center m/c/s/w/t/p = apps
+void uiDebugCmd(char c) {
+  switch (c) {
+    case 'f': uiBackToFace(); break;
+    case 'g': go(scrGrid, view == V_APP ? -1 : 1, 0, V_GRID); break;
+    case 'u': go(scrCC, 0, 1, V_CC); break;
+    case 'm': uiOpenApp(appMotion()); break;
+    case 'c': uiOpenApp(appCalculator()); break;
+    case 's': uiOpenApp(appSettings()); break;
+    case 'w': uiOpenApp(appWeather()); break;
+    case 't': uiOpenApp(appTimer()); break;
+    case 'p': uiOpenApp(appStopwatch()); break;
+    case 'r': lv_obj_invalidate(lv_screen_active()); break;   // full redraw benchmark
+    case 'b': { lv_obj_t *b = uiScreen(); lv_screen_load(b); view = V_APP; break; }   // blank screen
+  }
 }
 
 void uiTick() {

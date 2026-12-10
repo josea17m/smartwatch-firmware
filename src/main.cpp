@@ -4,28 +4,19 @@
 #include <Wire.h>
 #include <Preferences.h>
 #include <sys/time.h>
-#include <Arduino_GFX_Library.h>
+#include "disp.h"
 #define XPOWERS_CHIP_AXP2101
 #include <XPowersLib.h>
 #include "SensorPCF85063.hpp"
 #include "SensorQMI8658.hpp"
 #include "TouchDrvCSTXXX.hpp"
 
-#define LCD_CS 12
-#define LCD_SCK 38
-#define LCD_D0 4
-#define LCD_D1 5
-#define LCD_D2 6
-#define LCD_D3 7
-#define LCD_RST 39
 #define TOUCH_INT 11
 #define TOUCH_RST 40
 #define BTN_BOOT 0
-#define W 466
-#define H 466
+#define W DISP_W
+#define H DISP_H
 
-static Arduino_DataBus *bus = new Arduino_ESP32QSPI(LCD_CS, LCD_SCK, LCD_D0, LCD_D1, LCD_D2, LCD_D3);
-static Arduino_CO5300 *gfx = new Arduino_CO5300(bus, LCD_RST, 0, W, H, 6, 0, 0, 0);
 static XPowersAXP2101 pmu;
 static SensorPCF85063 rtc;
 static SensorQMI8658 imu;
@@ -39,6 +30,7 @@ static bool keepAwake = false;
 static uint32_t lastInteraction = 0;
 static bool swallowTouch = false;
 static bool clockValid = false;
+static uint32_t statFrames = 0, statFrameUs = 0, statTouchUs = 0, statRefrStart = 0, statLvUs = 0, statLoopUs = 0, statLoops = 0, statGapUs = 0, statDelayUs = 0, lastLoopEnd = 0;
 
 // ---------- settings ----------
 void cfgLoad() {
@@ -170,34 +162,41 @@ static bool raiseDetected() {
 }
 
 // ---------- display ----------
-void hwSetBrightness(uint8_t v) { if (screenOn) gfx->setBrightness(v); }
+void hwSetBrightness(uint8_t v) { if (screenOn) dispBrightness(v); }
 void hwKeepAwake(bool on) { keepAwake = on; hwPoke(); }
 void hwPoke() { lastInteraction = millis(); }
 
 static void screenSet(bool on) {
   if (on == screenOn) return;
   screenOn = on;
-  if (on) { gfx->displayOn(); gfx->setBrightness(cfg.brightness); }
-  else { gfx->setBrightness(0); gfx->displayOff(); }
+  if (on) { dispPower(true); dispBrightness(cfg.brightness); }
+  else { dispBrightness(0); dispPower(false); }
   hwPoke();
 }
 
-static void flushCb(lv_display_t *d, const lv_area_t *a, uint8_t *px) {
-  // Render buffer is already internal DMA RAM: send it straight to the panel.
-  gfx->startWrite();
-  gfx->draw16bitRGBBitmap(a->x1, a->y1, (uint16_t *)px, lv_area_get_width(a), lv_area_get_height(a));
-  gfx->endWrite();
-  lv_display_flush_ready(d);
+// ---- frame statistics (printed over serial once per second while rendering) ----
+static void refrStartCb(lv_event_t *) { statRefrStart = micros(); }
+extern uint32_t uiLastSnapUs;
+static uint32_t traceUntil = 0, traceFrames = 0, traceStart = 0, traceWorst = 0;
+static void refrReadyCb(lv_event_t *) {
+  const uint32_t dt = micros() - statRefrStart;
+  statFrames++; statFrameUs += dt;
+  if (traceUntil && (int32_t)(millis() - traceUntil) < 0) { traceFrames++; if (dt > traceWorst) traceWorst = dt; }
 }
-
-static void rounderCb(lv_event_t *e) {   // CO5300 needs even-aligned areas
-  lv_area_t *a = (lv_area_t *)lv_event_get_param(e);
-  a->x1 &= ~1; a->y1 &= ~1; a->x2 |= 1; a->y2 |= 1;
+static void statsPrint() {
+  if (!statFrames) return;
+  Serial.printf("[fps] %lu  frame=%.1fms  dma=%.1fms  touch=%.1fms/s  lv=%.0fms/s  loop=%.0fms/s gap=%.0fms/s delay=%.0fms/s n=%lu\n", (unsigned long)statFrames,
+                statFrameUs / 1000.0f / statFrames, dispFlushUs / 1000.0f / statFrames, statTouchUs / 1000.0f,
+                statLvUs / 1000.0f, statLoopUs / 1000.0f, statGapUs / 1000.0f, statDelayUs / 1000.0f, (unsigned long)statLoops);
+  statFrames = statFrameUs = statTouchUs = statLvUs = statLoopUs = statLoops = statGapUs = statDelayUs = 0;
+  dispFlushUs = 0;
 }
 
 static void touchRead(lv_indev_t *, lv_indev_data_t *data) {
   int16_t x[5], y[5];
+  const uint32_t t0 = micros();
   bool down = hw.touchOk && touch.getPoint(x, y, 1) > 0;
+  statTouchUs += micros() - t0;
   if (down && !screenOn) { screenSet(true); swallowTouch = true; }
   if (!down) swallowTouch = false;
   if (down && !swallowTouch) {
@@ -229,20 +228,13 @@ void setup() {
   if (hw.touchOk) { touch.setMaxCoordinates(W, H); touch.setMirrorXY(true, true); }
   Serial.printf("[init] pmu=%d rtc=%d imu=%d touch=%d\n", hw.pmuOk, hw.rtcOk, hw.imuOk, hw.touchOk);
 
-  // QSPI clock: ESP32-S3 divides 80 MHz, so 30 MHz really ran at 26.7 MHz. 80 MHz = 3x bandwidth.
-  gfx->begin(80000000);
-  gfx->setBrightness(cfg.brightness);
+  Wire.setClock(400000);   // touch/PMU/IMU reads were costing frame time at 100 kHz
 
   lv_init();
   lv_tick_set_cb(tickCb);
-  // Internal SRAM renders several times faster than PSRAM.
-  const uint32_t bufBytes = W * 48 * sizeof(lv_color_t);
-  void *buf = heap_caps_malloc(bufBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-  if (!buf) buf = heap_caps_malloc(bufBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  lv_display_t *disp = lv_display_create(W, H);
-  lv_display_set_flush_cb(disp, flushCb);
-  lv_display_set_buffers(disp, buf, NULL, bufBytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
-  lv_display_add_event_cb(disp, rounderCb, LV_EVENT_INVALIDATE_AREA, NULL);
+  lv_display_t *disp = dispBegin(cfg.brightness);
+  lv_display_add_event_cb(disp, refrStartCb, LV_EVENT_REFR_START, NULL);
+  lv_display_add_event_cb(disp, refrReadyCb, LV_EVENT_REFR_READY, NULL);
   lv_indev_t *indev = lv_indev_create();
   lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
   lv_indev_set_read_cb(indev, touchRead);
@@ -253,6 +245,8 @@ void setup() {
 }
 
 void loop() {
+  const uint32_t loopT0 = micros();
+  if (lastLoopEnd) statGapUs += loopT0 - lastLoopEnd;
   const uint32_t now = millis();
   static uint32_t tSec = 0, tFast = 0;
 
@@ -279,14 +273,35 @@ void loop() {
   if (now - tSec >= 1000) {
     tSec = now;
     pmuRead();
+    statsPrint();
     if (net.rtcNeedsWrite) { rtcWriteFromSystem(); net.rtcNeedsWrite = false; }
     uiTick();
   }
 
-  if (screenOn && !keepAwake && now - lastInteraction > cfg.screenTimeoutS * 1000UL) screenSet(false);
+  // Debug navigation over serial (used for FPS benchmarks): see uiDebugCmd()
+  while (Serial.available()) {
+    screenSet(true); uiDebugCmd(Serial.read()); hwPoke();
+    traceStart = millis(); traceUntil = traceStart + 240; traceFrames = 0; traceWorst = 0;   // transitions last 220 ms
+  }
+  if (traceUntil && (int32_t)(millis() - traceUntil) >= 0) {
+    Serial.printf("[anim] %lu frames in 240ms = %lu fps, worst frame %.1fms, snapshots %.1fms\n", (unsigned long)traceFrames,
+                  (unsigned long)(traceFrames * 1000 / 240), traceWorst / 1000.0f, uiLastSnapUs / 1000.0f);
+    traceUntil = 0;
+  }
 
-  lv_timer_handler();
-  delay(screenOn ? 5 : 30);
+  // fresh millis(): lastInteraction may be newer than `now` (button/serial this iteration)
+  if (screenOn && !keepAwake && (int32_t)(millis() - lastInteraction) > (int32_t)(cfg.screenTimeoutS * 1000UL)) screenSet(false);
+
+  const uint32_t lvT0 = micros();
+  uint32_t idle = uiTransitionStep() ? 0 : lv_timer_handler();
+  statLvUs += micros() - lvT0;
+  statLoops++;
+  statLoopUs += micros() - loopT0;
+  const uint32_t dT0 = micros();
+  if (!screenOn) delay(30);
+  else if (idle > 1) delay(min<uint32_t>(idle, 5));
+  statDelayUs += micros() - dT0;
+  lastLoopEnd = micros();
 }
 
 // Allow UI to wake the screen (timer alarm)
