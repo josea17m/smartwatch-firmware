@@ -31,6 +31,7 @@ static bool keepAwake = false;
 static uint32_t lastInteraction = 0;
 static bool swallowTouch = false;
 static bool clockValid = false;
+static uint32_t statTouchInts = 0, statTouchStale = 0;
 static uint32_t statFrames = 0, statFrameUs = 0, statTouchUs = 0, statRefrStart = 0, statLvUs = 0, statLoopUs = 0, statLoops = 0, statGapUs = 0, statDelayUs = 0, lastLoopEnd = 0;
 
 // ---------- settings ----------
@@ -188,18 +189,44 @@ static void refrReadyCb(lv_event_t *) {
 }
 static void statsPrint() {
   if (!statFrames) return;
-  Serial.printf("[fps] %lu  frame=%.1fms  dma=%.1fms  touch=%.1fms/s  lv=%.0fms/s  loop=%.0fms/s gap=%.0fms/s delay=%.0fms/s n=%lu\n", (unsigned long)statFrames,
+  Serial.printf("[fps] %lu  frame=%.1fms  dma=%.1fms  touch=%.1fms/s  lv=%.0fms/s  loop=%.0fms/s gap=%.0fms/s delay=%.0fms/s n=%lu int=%lu stale=%lu\n", (unsigned long)statFrames,
                 statFrameUs / 1000.0f / statFrames, dispFlushUs / 1000.0f / statFrames, statTouchUs / 1000.0f,
-                statLvUs / 1000.0f, statLoopUs / 1000.0f, statGapUs / 1000.0f, statDelayUs / 1000.0f, (unsigned long)statLoops);
+                statLvUs / 1000.0f, statLoopUs / 1000.0f, statGapUs / 1000.0f, statDelayUs / 1000.0f, (unsigned long)statLoops,
+                (unsigned long)statTouchInts, (unsigned long)statTouchStale);
+  statTouchInts = statTouchStale = 0;
   statFrames = statFrameUs = statTouchUs = statLvUs = statLoopUs = statLoops = statGapUs = statDelayUs = 0;
   dispFlushUs = 0;
 }
+
+// The CST9217 sometimes drops the "finger lifted" report: it then keeps answering with the last
+// pressed frame until the next touch, and LVGL sees one endless press (the UI looks frozen).
+// Every fresh report pulses the INT line, so a press that brings no new INT pulse and no new
+// coordinates for TOUCH_STALE_MS is stale: treat it as released until the controller reports again.
+#define TOUCH_STALE_MS 150
+static volatile uint32_t touchIntCount = 0;
+static void IRAM_ATTR touchIsr() { touchIntCount++; }
 
 static void touchRead(lv_indev_t *, lv_indev_data_t *data) {
   int16_t x[5], y[5];
   const uint32_t t0 = micros();
   bool down = hw.touchOk && touch.getPoint(x, y, 1) > 0;
   statTouchUs += micros() - t0;
+  static uint32_t seenInts = 0, freshMs = 0;
+  static int16_t lastX = -1, lastY = -1;
+  static bool stale = false;
+  const uint32_t ints = touchIntCount, now = millis();
+  const bool newInt = ints != seenInts;
+  if (newInt) { statTouchInts += ints - seenInts; seenInts = ints; }
+  if (down) {
+    const bool moved = x[0] != lastX || y[0] != lastY;
+    if (newInt || moved) { freshMs = now; stale = false; }
+    lastX = x[0]; lastY = y[0];
+    // Only trust the INT line once it has been seen working, so a board without it keeps plain polling.
+    if (!stale && ints && now - freshMs > TOUCH_STALE_MS) { stale = true; statTouchStale++; Serial.println("[touch] stale press dropped"); }
+    if (stale) down = false;
+  } else {
+    lastX = lastY = -1; stale = false; freshMs = now;
+  }
   if (down && !screenOn) { screenSet(true); swallowTouch = true; }
   static bool wasDown = false;
   if (down != wasDown) { Serial.printf("[touch] %s %d,%d\n", down ? "down" : "up", down ? x[0] : 0, down ? y[0] : 0); wasDown = down; }
@@ -233,7 +260,10 @@ void setup() {
   imuInit();
   touch.setPins(TOUCH_RST, TOUCH_INT);
   hw.touchOk = touch.begin(Wire, 0x5A, hw.i2cSda, hw.i2cScl);
-  if (hw.touchOk) { touch.setMaxCoordinates(W, H); touch.setMirrorXY(true, true); }
+  if (hw.touchOk) {
+    touch.setMaxCoordinates(W, H); touch.setMirrorXY(true, true);
+    attachInterrupt(digitalPinToInterrupt(TOUCH_INT), touchIsr, FALLING);
+  }
   Serial.printf("[init] pmu=%d rtc=%d imu=%d touch=%d\n", hw.pmuOk, hw.rtcOk, hw.imuOk, hw.touchOk);
 
   // I2C stays at 100 kHz: at 400 kHz the touch controller stopped reporting touches.
