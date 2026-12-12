@@ -21,7 +21,7 @@ static String scanOptions;
 static char pass[65] = "";
 static float lat = 0, lon = 0;
 static uint32_t nextSyncAt = 0;
-static const uint32_t SYNC_EVERY_MS = 30UL * 60 * 1000;
+static const uint32_t SYNC_EVERY_MS = 60UL * 60 * 1000;   // hourly: each sync is ~10 s of Wi-Fi at ~100 mA
 static const uint32_t RETRY_MS = 5UL * 60 * 1000;
 
 const char *weatherText(int c) {
@@ -134,19 +134,50 @@ static void doSync() {
   bool wxOk = false;
   if (lat != 0 || lon != 0) {
     setStatus("Getting weather...");
-    char url[256];
+    char url[512];
     snprintf(url, sizeof url,
              "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
-             "&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min"
-             "&timezone=auto&forecast_days=1",
+             "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day"
+             "&hourly=temperature_2m,weather_code,precipitation_probability&forecast_hours=12"
+             "&daily=temperature_2m_max,temperature_2m_min,weather_code,sunrise,sunset,uv_index_max,precipitation_probability_max"
+             "&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto&forecast_days=5",
              lat, lon);
     JsonDocument w;
     if (getJson(url, w)) {
-      net.temp = w["current"]["temperature_2m"];
-      net.wcode = w["current"]["weather_code"];
-      net.tmax = w["daily"]["temperature_2m_max"][0];
-      net.tmin = w["daily"]["temperature_2m_min"][0];
+      JsonObject cur = w["current"], daily = w["daily"], hourly = w["hourly"];
+      net.temp = cur["temperature_2m"];
+      net.feels = cur["apparent_temperature"];
+      net.humidity = cur["relative_humidity_2m"];
+      net.wcode = cur["weather_code"];
+      net.wind = cur["wind_speed_10m"];
+      net.isDay = (int)cur["is_day"] != 0;
+      net.tmax = daily["temperature_2m_max"][0];
+      net.tmin = daily["temperature_2m_min"][0];
+      net.uv = daily["uv_index_max"][0];
+      net.rainPct = daily["precipitation_probability_max"][0] | 0;
+      auto minutesOf = [](const char *iso) { return iso && strlen(iso) >= 16 ? atoi(iso + 11) * 60 + atoi(iso + 14) : -1; };
+      net.sunrise = minutesOf(daily["sunrise"][0] | "");
+      net.sunset = minutesOf(daily["sunset"][0] | "");
+      int n = 0;
+      for (size_t i = 0; i < hourly["time"].size() && n < 12; i++, n++) {
+        const char *t = hourly["time"][i] | "";
+        net.hours[n] = {(int8_t)(strlen(t) >= 13 ? atoi(t + 11) : 0), (int16_t)lroundf(hourly["temperature_2m"][i] | 0.0f),
+                        (int8_t)(hourly["weather_code"][i] | 0), (uint8_t)(hourly["precipitation_probability"][i] | 0)};
+      }
+      net.nHours = n;
+      n = 0;
+      for (size_t i = 0; i < daily["time"].size() && n < 5; i++, n++) {
+        const char *d = daily["time"][i] | "2026-01-01";
+        struct tm dt = {};
+        dt.tm_year = atoi(d) - 1900; dt.tm_mon = atoi(d + 5) - 1; dt.tm_mday = atoi(d + 8); dt.tm_hour = 12;
+        time_t tt = mktime(&dt);   // TZ is UTC; only the weekday is used
+        struct tm o; gmtime_r(&tt, &o);
+        net.days[n] = {(int8_t)o.tm_wday, (int16_t)lroundf(daily["temperature_2m_max"][i] | 0.0f), (int16_t)lroundf(daily["temperature_2m_min"][i] | 0.0f),
+                       (int8_t)(daily["weather_code"][i] | 0), (uint8_t)(daily["precipitation_probability_max"][i] | 0)};
+      }
+      net.nDays = n;
       net.utcOffset = w["utc_offset_seconds"];
+      net.updatedAt = millis();
       net.weatherOk = wxOk = true;
       saveLocation();
     }
@@ -292,6 +323,14 @@ void netStartPortal() {
   portalStartReq = true;
 }
 void netStopPortal() { portalStopReq = true; }
+
+// True while the net task has work now or due: the main loop must not light-sleep then.
+bool netBusy() { return net.syncing || syncReq; }
+
+bool netNeedsAwake() {
+  return net.portalActive || net.syncing || syncReq || portalStartReq || portalStopReq ||
+         (net.ssid[0] && (int32_t)(millis() - nextSyncAt) >= 0);
+}
 
 void netForget() {
   Preferences p;

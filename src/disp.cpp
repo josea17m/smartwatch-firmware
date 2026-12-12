@@ -191,4 +191,14 @@ lv_display_t *dispBegin(uint8_t brightness) {
 }
 
 void dispBrightness(uint8_t v) { cmd1(0x51, v); }
-void dispPower(bool on) { cmd(on ? 0x29 : 0x28); }
+// Off = display off + sleep in (the panel then draws ~0 instead of keeping its scan running); the frame
+// memory is kept. The DCS rule is 120 ms between sleep in and sleep out, and 5 ms after sleep out.
+void dispPower(bool on) {
+  static uint32_t lastSlp = 0;
+  const uint32_t since = millis() - lastSlp;
+  if (lastSlp && since < 120) delay(120 - since);
+  dispWaitIdle();
+  if (on) { cmd(0x11); delay(10); cmd(0x29); }
+  else { cmd(0x28); cmd(0x10); }
+  lastSlp = millis();
+}

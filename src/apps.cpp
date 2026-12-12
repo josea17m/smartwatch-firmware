@@ -304,44 +304,431 @@ lv_obj_t *appCalculator() {
   return s;
 }
 
-// ================= Weather =================
-static lv_obj_t *wxCity, *wxTemp, *wxDesc, *wxHL, *wxStatus;
+// ================= Shared drawing helpers =================
+static lv_obj_t *blob(lv_obj_t *p, int x, int y, int w, int h, lv_color_t c) {
+  lv_obj_t *o = lv_obj_create(p);
+  lv_obj_remove_style_all(o);
+  lv_obj_set_pos(o, x, y);
+  lv_obj_set_size(o, w, h);
+  lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_color(o, c, 0);
+  lv_obj_set_style_radius(o, LV_RADIUS_CIRCLE, 0);
+  lv_obj_remove_flag(o, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+  lv_obj_add_flag(o, (lv_obj_flag_t)(LV_OBJ_FLAG_GESTURE_BUBBLE | LV_OBJ_FLAG_EVENT_BUBBLE));
+  return o;
+}
 
-static void wxTimer(lv_timer_t *) {
-  lv_label_set_text(wxCity, net.city[0] ? net.city : "No city set");
-  if (net.weatherOk) {
-    char b[48];
-    snprintf(b, sizeof b, "%d°", (int)lroundf(net.temp));
-    lv_label_set_text(wxTemp, b);
-    lv_label_set_text(wxDesc, weatherText(net.wcode));
-    snprintf(b, sizeof b, "H %d°   L %d°", (int)lroundf(net.tmax), (int)lroundf(net.tmin));
-    lv_label_set_text(wxHL, b);
-  } else {
-    lv_label_set_text(wxTemp, "--");
-    lv_label_set_text(wxDesc, net.ssid[0] ? "Not loaded yet" : "Set up Wi-Fi first");
-    lv_label_set_text(wxHL, "");
+static lv_obj_t *plainBox(lv_obj_t *p, int w, int h) {
+  lv_obj_t *o = lv_obj_create(p);
+  lv_obj_remove_style_all(o);
+  lv_obj_set_size(o, w, h);
+  lv_obj_remove_flag(o, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+  lv_obj_add_flag(o, (lv_obj_flag_t)(LV_OBJ_FLAG_GESTURE_BUBBLE | LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_SCROLL_CHAIN));
+  return o;
+}
+
+WxKind wxKind(int c) {
+  if (c <= 0) return WX_CLEAR;
+  if (c <= 2) return WX_PARTLY;
+  if (c == 3) return WX_CLOUDY;
+  if (c <= 48) return WX_FOG;
+  if (c <= 67 || (c >= 80 && c <= 82)) return WX_RAIN;
+  if (c <= 77 || c == 85 || c == 86) return WX_SNOW;
+  return WX_STORM;
+}
+
+static void cloudShape(lv_obj_t *p, int x, int y, int w, lv_color_t c) {   // ~0.6 w tall
+  blob(p, x, y + w * 27 / 100, w, w * 33 / 100, c);
+  blob(p, x + w * 12 / 100, y + w * 13 / 100, w * 42 / 100, w * 42 / 100, c);
+  blob(p, x + w * 38 / 100, y, w * 50 / 100, w * 50 / 100, c);
+}
+
+static void sunShape(lv_obj_t *p, int x, int y, int d) {
+  lv_obj_t *glow = blob(p, x - d / 8, y - d / 8, d + d / 4, d + d / 4, lv_color_hex(0xFFD60A));
+  lv_obj_set_style_bg_opa(glow, LV_OPA_30, 0);
+  blob(p, x, y, d, d, lv_color_hex(0xFFD60A));
+}
+
+static void moonShape(lv_obj_t *p, int x, int y, int d) {
+  lv_obj_t *a = lv_arc_create(p);
+  lv_obj_set_size(a, d, d);
+  lv_obj_set_pos(a, x, y);
+  lv_obj_remove_style(a, NULL, LV_PART_KNOB);
+  lv_obj_remove_flag(a, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_flag(a, LV_OBJ_FLAG_GESTURE_BUBBLE);
+  lv_obj_set_style_arc_opa(a, LV_OPA_TRANSP, LV_PART_MAIN);
+  lv_obj_set_style_arc_width(a, max(2, d * 26 / 100), LV_PART_INDICATOR);
+  lv_obj_set_style_arc_color(a, lv_color_hex(0xE5E5EA), LV_PART_INDICATOR);
+  lv_obj_set_style_arc_rounded(a, true, LV_PART_INDICATOR);
+  lv_arc_set_bg_angles(a, 0, 360);
+  lv_arc_set_angles(a, 75, 285);   // a "C" opening to the right reads as a crescent
+}
+
+lv_obj_t *wxIcon(lv_obj_t *p, int code, bool day, int s) {
+  lv_obj_t *c = plainBox(p, s, s);
+  const WxKind k = wxKind(code);
+  const lv_color_t white = lv_color_hex(0xF2F2F7), grey = lv_color_hex(0xC7C7CC), dark = lv_color_hex(0x8E8E93);
+  switch (k) {
+    case WX_CLEAR:
+      if (day) sunShape(c, s * 22 / 100, s * 22 / 100, s * 56 / 100);
+      else moonShape(c, s * 18 / 100, s * 18 / 100, s * 64 / 100);
+      break;
+    case WX_PARTLY:
+      if (day) sunShape(c, s * 44 / 100, s * 8 / 100, s * 44 / 100);
+      else moonShape(c, s * 44 / 100, s * 4 / 100, s * 48 / 100);
+      cloudShape(c, s * 2 / 100, s * 36 / 100, s * 80 / 100, white);
+      break;
+    case WX_CLOUDY:
+      cloudShape(c, s * 5 / 100, s * 20 / 100, s * 90 / 100, grey);
+      break;
+    case WX_FOG:
+      for (int i = 0; i < 3; i++) blob(c, s * (10 + i * 6) / 100, s * (26 + i * 18) / 100, s * (80 - i * 12) / 100, max(2, s / 10), grey);
+      break;
+    case WX_RAIN:
+    case WX_SNOW:
+    case WX_STORM: {
+      cloudShape(c, s * 8 / 100, s * 6 / 100, s * 84 / 100, k == WX_STORM ? dark : grey);
+      for (int i = 0; i < 3; i++) {
+        const int x = s * (24 + i * 22) / 100, y = s * 68 / 100;
+        if (k == WX_RAIN) blob(c, x, y, max(2, s * 8 / 100), max(4, s * 22 / 100), lv_color_hex(0x64D2FF));
+        else if (k == WX_SNOW) blob(c, x, y + s / 20, max(3, s * 12 / 100), max(3, s * 12 / 100), white);
+      }
+      if (k == WX_STORM) {
+        lv_obj_t *l = uiLabel(c, s >= 56 ? &lv_font_montserrat_24 : s >= 32 ? &lv_font_montserrat_16 : &lv_font_montserrat_10,
+                              lv_color_hex(0xFFD60A), LV_SYMBOL_CHARGE);
+        lv_obj_align(l, LV_ALIGN_BOTTOM_MID, 0, 0);
+      }
+      break;
+    }
   }
-  lv_label_set_text(wxStatus, net.status);
+  return c;
+}
+
+void fmtThousands(char *b, size_t n, uint32_t v) {
+  if (v >= 1000000) snprintf(b, n, "%lu,%03lu,%03lu", (unsigned long)(v / 1000000), (unsigned long)(v / 1000 % 1000), (unsigned long)(v % 1000));
+  else if (v >= 1000) snprintf(b, n, "%lu,%03lu", (unsigned long)(v / 1000), (unsigned long)(v % 1000));
+  else snprintf(b, n, "%lu", (unsigned long)v);
+}
+
+void fmtClock(char *b, size_t n, int m) {
+  const int h = m / 60 % 24, mm = m % 60;
+  if (cfg.h24) snprintf(b, n, "%d:%02d", h, mm);
+  else snprintf(b, n, "%d:%02d %s", h % 12 ? h % 12 : 12, mm, h < 12 ? "AM" : "PM");
+}
+
+static void fmtHour(char *b, size_t n, int h) {
+  if (cfg.h24) snprintf(b, n, "%02d", h);
+  else snprintf(b, n, "%d%s", h % 12 ? h % 12 : 12, h < 12 ? "AM" : "PM");
+}
+
+lv_color_t tempColor(int f) {
+  if (f < 40) return lv_color_hex(0x5AC8FA);
+  if (f < 60) return lv_color_hex(0x63E6BE);
+  if (f < 75) return lv_color_hex(0xFFD60A);
+  if (f < 88) return lv_color_hex(0xFF9F0A);
+  return lv_color_hex(0xFF453A);
+}
+
+// Rounded tile. On the weather sky it is translucent white, elsewhere the dark pill grey.
+static lv_obj_t *tile(lv_obj_t *p, int w, int h, bool onSky) {
+  lv_obj_t *c = plainBox(p, w, h);
+  lv_obj_set_style_bg_opa(c, onSky ? LV_OPA_20 : LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_color(c, onSky ? lv_color_white() : PILL, 0);
+  lv_obj_set_style_radius(c, 24, 0);
+  return c;
+}
+
+static void detailTile(lv_obj_t *p, const char *cap, const char *val, bool onSky) {
+  lv_obj_t *t = tile(p, 164, 84, onSky);
+  lv_obj_t *c = uiLabel(t, &lv_font_montserrat_12, lv_color_white(), cap);
+  lv_obj_set_style_text_opa(c, LV_OPA_70, 0);
+  lv_obj_set_pos(c, 16, 14);
+  lv_obj_t *v = uiLabel(t, &lv_font_montserrat_26, lv_color_white(), val);
+  lv_obj_set_pos(v, 16, 38);
+}
+
+static lv_obj_t *tileGrid(lv_obj_t *p) {   // two columns of detail tiles
+  lv_obj_t *g = plainBox(p, 340, LV_SIZE_CONTENT);
+  lv_obj_set_flex_flow(g, LV_FLEX_FLOW_ROW_WRAP);
+  lv_obj_set_style_pad_column(g, 12, 0);
+  lv_obj_set_style_pad_row(g, 12, 0);
+  return g;
+}
+
+static void scrollPage(lv_obj_t *s, int padTop) {   // vertical list, swipe right still goes back
+  lv_obj_add_flag(s, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_scroll_dir(s, LV_DIR_VER);
+  lv_obj_set_scrollbar_mode(s, LV_SCROLLBAR_MODE_OFF);
+  lv_obj_set_flex_flow(s, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(s, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_top(s, padTop, 0);
+  lv_obj_set_style_pad_bottom(s, 120, 0);
+  lv_obj_set_style_pad_row(s, 10, 0);
+}
+
+// ================= Weather =================
+// Sky-coloured background, big temperature, hourly strip, detail tiles, 5-day list. Fahrenheit.
+static const char *WDAY[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+static lv_obj_t *wxScr, *wxFoot;
+static uint32_t wxShownAt = 0;
+static bool wxShownOk = false, wxShownBusy = false;
+
+static void skyColors(uint32_t &top, uint32_t &bottom) {
+  if (!net.weatherOk) { top = 0x2C2C2E; bottom = 0x000000; return; }
+  if (!net.isDay) { top = 0x172447; bottom = 0x000000; return; }
+  switch (wxKind(net.wcode)) {
+    case WX_CLEAR: case WX_PARTLY: top = 0x2F7BE0; bottom = 0x0B2A5C; break;
+    case WX_RAIN: case WX_STORM: top = 0x4A5A70; bottom = 0x0E1218; break;
+    case WX_SNOW: top = 0x8496AD; bottom = 0x26303D; break;
+    default: top = 0x627285; bottom = 0x1B222B; break;
+  }
 }
 
 static void wxUpdate(lv_event_t *) { netRequestSync(); }
 
+static void wxBuildFoot() {
+  lv_obj_clean(wxFoot);
+  wxShownBusy = netBusy();
+  if (wxShownBusy) {
+    lv_obj_t *sp = lv_spinner_create(wxFoot);
+    lv_obj_set_size(sp, 40, 40);
+    lv_obj_center(sp);
+    lv_obj_set_style_arc_width(sp, 4, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(sp, 4, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(sp, lv_color_white(), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_opa(sp, LV_OPA_20, LV_PART_MAIN);
+  } else {
+    lv_obj_t *b = uiButton(wxFoot, LV_SYMBOL_REFRESH "  Update", lv_color_white(), lv_color_white(), 180, 52, wxUpdate, nullptr);
+    lv_obj_set_style_bg_opa(b, LV_OPA_20, 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_40, LV_STATE_PRESSED);
+    lv_obj_set_style_text_font(lv_obj_get_child(b, 0), &lv_font_montserrat_16, 0);
+    lv_obj_center(b);
+  }
+}
+
+static void wxBuild() {
+  lv_obj_clean(wxScr);
+  wxShownAt = net.updatedAt;
+  wxShownOk = net.weatherOk;
+  uint32_t top, bottom;
+  skyColors(top, bottom);
+  lv_obj_set_style_bg_color(wxScr, lv_color_hex(top), 0);
+  lv_obj_set_style_bg_grad_color(wxScr, lv_color_hex(bottom), 0);
+  lv_obj_set_style_bg_grad_dir(wxScr, LV_GRAD_DIR_VER, 0);
+  char b[48];
+
+  lv_obj_t *city = uiLabel(wxScr, &lv_font_montserrat_16, lv_color_white(), net.city[0] ? net.city : "Weather");
+  lv_label_set_long_mode(city, LV_LABEL_LONG_DOT);
+  lv_obj_set_style_max_width(city, 240, 0);
+
+  if (!net.weatherOk) {
+    wxIcon(wxScr, 3, true, 96);
+    uiLabel(wxScr, &inter_thin_80, lv_color_white(), "--");
+    lv_obj_t *m = uiLabel(wxScr, &lv_font_montserrat_16, lv_color_white(),
+                          !net.ssid[0] ? "Set up Wi-Fi in Settings\nto get the weather" : "No weather yet");
+    lv_obj_set_style_text_align(m, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_opa(m, LV_OPA_70, 0);
+  } else {
+    wxIcon(wxScr, net.wcode, net.isDay, 60);
+    snprintf(b, sizeof b, "%d°", (int)lroundf(net.temp));
+    lv_obj_t *t = uiLabel(wxScr, &inter_thin_80, lv_color_white(), b);
+    lv_obj_set_style_translate_x(t, 12, 0);   // the degree sign makes the number look left-heavy
+    uiLabel(wxScr, &lv_font_montserrat_20, lv_color_white(), weatherText(net.wcode));
+    snprintf(b, sizeof b, "H:%d°   L:%d°", (int)lroundf(net.tmax), (int)lroundf(net.tmin));
+    uiLabel(wxScr, &lv_font_montserrat_16, lv_color_white(), b);
+
+    // Hourly strip: now + next 5 hours
+    if (net.nHours > 0) {
+      lv_obj_t *h = tile(wxScr, 340, 112, true);
+      lv_obj_set_flex_flow(h, LV_FLEX_FLOW_ROW);
+      lv_obj_set_flex_align(h, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+      for (int i = 0; i < min(6, net.nHours); i++) {
+        lv_obj_t *col = plainBox(h, 50, 96);
+        lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(col, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        if (i == 0) strcpy(b, "Now");
+        else fmtHour(b, sizeof b, net.hours[i].hour);
+        lv_obj_t *hl = uiLabel(col, &lv_font_montserrat_12, lv_color_white(), b);
+        lv_obj_set_style_text_opa(hl, LV_OPA_80, 0);
+        const bool day = net.sunrise < 0 || (net.hours[i].hour * 60 >= net.sunrise && net.hours[i].hour * 60 < net.sunset);
+        wxIcon(col, net.hours[i].code, day, 30);
+        snprintf(b, sizeof b, "%d°", net.hours[i].temp);
+        uiLabel(col, &lv_font_montserrat_16, lv_color_white(), b);
+      }
+    }
+
+    // Details
+    lv_obj_t *g = tileGrid(wxScr);
+    snprintf(b, sizeof b, "%d°", (int)lroundf(net.feels));
+    detailTile(g, "FEELS LIKE", b, true);
+    snprintf(b, sizeof b, "%d%%", net.humidity);
+    detailTile(g, "HUMIDITY", b, true);
+    snprintf(b, sizeof b, "%d mph", (int)lroundf(net.wind));
+    detailTile(g, "WIND", b, true);
+    snprintf(b, sizeof b, "%d", (int)lroundf(net.uv));
+    detailTile(g, "UV INDEX", b, true);
+    snprintf(b, sizeof b, "%d%%", net.rainPct);
+    detailTile(g, "CHANCE OF RAIN", b, true);
+    struct tm now;
+    const int nowMin = clockNow(now) ? now.tm_hour * 60 + now.tm_min : 0;
+    const bool beforeSunset = net.sunrise >= 0 && nowMin >= net.sunrise && nowMin < net.sunset;
+    if (net.sunrise >= 0) {
+      fmtClock(b, sizeof b, beforeSunset ? net.sunset : net.sunrise);
+      detailTile(g, beforeSunset ? "SUNSET" : "SUNRISE", b, true);
+    }
+
+    // 5-day forecast with Apple-style temperature range bars
+    if (net.nDays > 0) {
+      int wmin = 999, wmax = -999;
+      for (int i = 0; i < net.nDays; i++) { wmin = min<int>(wmin, net.days[i].lo); wmax = max<int>(wmax, net.days[i].hi); }
+      const int range = max(1, wmax - wmin), BAR = 92;
+      lv_obj_t *d = tile(wxScr, 340, net.nDays * 46 + 16, true);
+      for (int i = 0; i < net.nDays; i++) {
+        const auto &dy = net.days[i];
+        const int y = 8 + i * 46;
+        lv_obj_t *n = uiLabel(d, &lv_font_montserrat_16, lv_color_white(), i == 0 ? "Today" : WDAY[dy.wday % 7]);
+        lv_obj_set_pos(n, 20, y + 13);
+        lv_obj_t *ic = wxIcon(d, dy.code, true, 28);
+        lv_obj_set_pos(ic, 88, y + 9);
+        snprintf(b, sizeof b, "%d°", dy.lo);
+        lv_obj_t *lo = uiLabel(d, &lv_font_montserrat_16, lv_color_white(), b);
+        lv_obj_set_style_text_opa(lo, LV_OPA_60, 0);
+        lv_obj_set_width(lo, 44);
+        lv_obj_set_style_text_align(lo, LV_TEXT_ALIGN_RIGHT, 0);
+        lv_obj_set_pos(lo, 124, y + 13);
+        lv_obj_t *track = blob(d, 178, y + 20, BAR, 6, lv_color_black());
+        lv_obj_set_style_bg_opa(track, LV_OPA_30, 0);
+        const int x0 = (dy.lo - wmin) * BAR / range, w = max(8, (dy.hi - dy.lo) * BAR / range);
+        lv_obj_t *seg = blob(track, min(x0, BAR - w), 0, w, 6, tempColor(dy.lo));
+        lv_obj_set_style_bg_grad_color(seg, tempColor(dy.hi), 0);
+        lv_obj_set_style_bg_grad_dir(seg, LV_GRAD_DIR_HOR, 0);
+        snprintf(b, sizeof b, "%d°", dy.hi);
+        lv_obj_t *hi = uiLabel(d, &lv_font_montserrat_16, lv_color_white(), b);
+        lv_obj_set_pos(hi, 282, y + 13);
+      }
+    }
+  }
+  wxFoot = plainBox(wxScr, 200, 64);
+  wxBuildFoot();
+}
+
+static void wxTimer(lv_timer_t *) {
+  if (net.updatedAt != wxShownAt || net.weatherOk != wxShownOk) wxBuild();
+  else if (netBusy() != wxShownBusy) wxBuildFoot();
+}
+
+static void wxDeleted(lv_event_t *) { wxScr = nullptr; }
+
 lv_obj_t *appWeather() {
+  wxScr = uiScreen();
+  scrollPage(wxScr, 40);
+  lv_obj_add_event_cb(wxScr, wxDeleted, LV_EVENT_DELETE, nullptr);
+  wxBuild();
+  screenTimer(wxScr, wxTimer, 500);
+  return wxScr;
+}
+
+// ================= Steps =================
+// Activity-style ring towards the daily goal, then distance, calories and an hourly chart.
+static const lv_color_t LIME = lv_color_hex(0x9BE22D);
+static lv_obj_t *spArc, *spCount, *spGoal, *spSub, *spBars[24], *spDist, *spCal, *spBest;
+static const uint16_t GOALS[] = {5000, 6000, 8000, 10000, 12000, 15000};
+
+static void spRefresh(lv_timer_t *) {
+  char b[40], c[24];
+  const uint32_t st = hw.steps;
+  fmtThousands(b, sizeof b, st);
+  lv_label_set_text(spCount, b);
+  fmtThousands(c, sizeof c, cfg.stepGoal);
+  snprintf(b, sizeof b, "of %s", c);
+  lv_label_set_text(spGoal, b);
+  const uint32_t pct = st * 100 / max<uint16_t>(1, cfg.stepGoal);
+  lv_arc_set_value(spArc, min<uint32_t>(pct, 100));
+  if (pct >= 100) lv_label_set_text(spSub, "Goal reached");
+  else lv_label_set_text_fmt(spSub, "%lu%%", (unsigned long)pct);
+  const float miles = st * 0.000473f;   // ~2.5 ft average stride
+  snprintf(b, sizeof b, "%.1f mi", miles);
+  lv_label_set_text(spDist, b);
+  snprintf(b, sizeof b, "%lu cal", (unsigned long)(st * 4 / 100));   // ~0.04 kcal per step
+  lv_label_set_text(spCal, b);
+  uint16_t mx = 1, best = 0;
+  for (int h = 0; h < 24; h++) if (hw.stepsHour[h] > mx) { mx = hw.stepsHour[h]; best = h; }
+  for (int h = 0; h < 24; h++) {
+    const int ht = hw.stepsHour[h] ? max(4, (int)hw.stepsHour[h] * 96 / mx) : 3;
+    lv_obj_set_height(spBars[h], ht);
+    lv_obj_set_style_bg_color(spBars[h], hw.stepsHour[h] ? LIME : DARK, 0);
+  }
+  if (mx > 1) { char hb[12]; snprintf(hb, sizeof hb, "%d%s", best % 12 ? best % 12 : 12, best < 12 ? " AM" : " PM"); lv_label_set_text(spBest, hb); }
+  else lv_label_set_text(spBest, "--");
+}
+
+static void spGoalTap(lv_event_t *) {
+  int i = 0;
+  while (i < 6 && GOALS[i] <= cfg.stepGoal) i++;
+  cfg.stepGoal = GOALS[i % 6];
+  cfgSave();
+  spRefresh(nullptr);
+}
+
+lv_obj_t *appSteps() {
   lv_obj_t *s = uiScreen();
-  wxCity = uiLabel(s, &lv_font_montserrat_16, BLUE, "");
-  lv_obj_align(wxCity, LV_ALIGN_TOP_MID, 0, 52);
-  wxTemp = uiLabel(s, &inter_thin_80, lv_color_white(), "");
-  lv_obj_align(wxTemp, LV_ALIGN_CENTER, 12, -60);   // the degree sign makes it look left-heavy
-  wxDesc = uiLabel(s, &lv_font_montserrat_20, lv_color_white(), "");
-  lv_obj_align(wxDesc, LV_ALIGN_CENTER, 0, 6);
-  wxHL = uiLabel(s, &lv_font_montserrat_16, GREY, "");
-  lv_obj_align(wxHL, LV_ALIGN_CENTER, 0, 40);
-  lv_obj_t *b = uiButton(s, LV_SYMBOL_REFRESH, PILL, BLUE, 64, 64, wxUpdate, nullptr);
-  lv_obj_align(b, LV_ALIGN_CENTER, 0, 112);
-  wxStatus = uiLabel(s, &lv_font_montserrat_12, GREY, "");
-  lv_obj_align(wxStatus, LV_ALIGN_BOTTOM_MID, 0, -48);
-  wxTimer(nullptr);
-  screenTimer(s, wxTimer, 500);
+  scrollPage(s, 0);
+  lv_obj_set_style_pad_row(s, 12, 0);
+
+  lv_obj_t *page = plainBox(s, 466, 466);   // first screenful: the ring
+  lv_obj_add_flag(page, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(page, spGoalTap, LV_EVENT_CLICKED, nullptr);
+  spArc = lv_arc_create(page);
+  lv_obj_set_size(spArc, 392, 392);
+  lv_obj_center(spArc);
+  lv_arc_set_bg_angles(spArc, 0, 360);
+  lv_arc_set_rotation(spArc, 270);
+  lv_arc_set_range(spArc, 0, 100);
+  lv_obj_remove_style(spArc, NULL, LV_PART_KNOB);
+  lv_obj_remove_flag(spArc, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_flag(spArc, (lv_obj_flag_t)(LV_OBJ_FLAG_GESTURE_BUBBLE | LV_OBJ_FLAG_EVENT_BUBBLE));
+  lv_obj_set_style_arc_width(spArc, 34, LV_PART_MAIN);
+  lv_obj_set_style_arc_width(spArc, 34, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_rounded(spArc, true, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_color(spArc, lv_color_mix(LIME, lv_color_black(), 60), LV_PART_MAIN);
+  lv_obj_set_style_arc_color(spArc, LIME, LV_PART_INDICATOR);
+  lv_obj_t *cap = uiLabel(page, &lv_font_montserrat_16, LIME, "STEPS");
+  lv_obj_align(cap, LV_ALIGN_CENTER, 0, -74);
+  spCount = uiLabel(page, &inter_light_48, lv_color_white(), "");
+  lv_obj_align(spCount, LV_ALIGN_CENTER, 0, -22);
+  spGoal = uiLabel(page, &lv_font_montserrat_16, GREY, "");
+  lv_obj_align(spGoal, LV_ALIGN_CENTER, 0, 28);
+  spSub = uiLabel(page, &lv_font_montserrat_20, LIME, "");
+  lv_obj_align(spSub, LV_ALIGN_CENTER, 0, 70);
+
+  lv_obj_t *g = tileGrid(s);
+  detailTile(g, "DISTANCE", "", false);
+  spDist = lv_obj_get_child(lv_obj_get_child(g, 0), 1);
+  detailTile(g, "ACTIVE ENERGY", "", false);
+  spCal = lv_obj_get_child(lv_obj_get_child(g, 1), 1);
+
+  lv_obj_t *chart = tile(s, 340, 196, false);
+  lv_obj_t *ct = uiLabel(chart, &lv_font_montserrat_12, GREY, "TODAY BY HOUR");
+  lv_obj_set_pos(ct, 20, 16);
+  spBest = uiLabel(chart, &lv_font_montserrat_12, LIME, "");
+  lv_obj_align(spBest, LV_ALIGN_TOP_RIGHT, -20, 16);
+  for (int h = 0; h < 24; h++) {
+    spBars[h] = blob(chart, 22 + h * 12, 0, 8, 3, DARK);
+    lv_obj_set_style_radius(spBars[h], 3, 0);
+    lv_obj_set_align(spBars[h], LV_ALIGN_BOTTOM_LEFT);
+    lv_obj_set_pos(spBars[h], 22 + h * 12, -40);
+  }
+  static const char *axis12[] = {"12A", "6A", "12P", "6P"}, *axis24[] = {"0", "6", "12", "18"};
+  for (int i = 0; i < 4; i++) {
+    lv_obj_t *l = uiLabel(chart, &lv_font_montserrat_12, GREY, cfg.h24 ? axis24[i] : axis12[i]);
+    lv_obj_set_align(l, LV_ALIGN_BOTTOM_LEFT);
+    lv_obj_set_pos(l, 20 + i * 72, -16);
+  }
+  lv_obj_t *hint = uiLabel(s, &lv_font_montserrat_12, GREY, "Tap the ring to change your goal");
+  lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
+
+  spRefresh(nullptr);
+  screenTimer(s, spRefresh, 1000);
   return s;
 }
 
@@ -372,10 +759,19 @@ static void wfCancel(lv_event_t *) { netStopPortal(); }
 static void wfSync(lv_event_t *) { netRequestSync(); }
 static void wfForget(lv_event_t *) { netForget(); wfBuild(); }
 
+// Only things the user can act on: progress and errors. No "Synced at" timestamps.
+static const char *wfStatusText() {
+  if (net.portalActive) return "";
+  if (netBusy()) return "Updating...";
+  if (!net.ssid[0]) return "Not connected";
+  if (strstr(net.status, "failed") || strstr(net.status, "no weather")) return net.status;
+  return "Connects hourly to update";
+}
+
 static void wfBuild() {
   lv_obj_clean(wfScr);
   wfShowingPortal = net.portalActive;
-  strlcpy(wfLastStatus, net.status, sizeof wfLastStatus);
+  strlcpy(wfLastStatus, wfStatusText(), sizeof wfLastStatus);
   if (net.portalActive) {
     lv_obj_t *t = uiLabel(wfScr, &lv_font_montserrat_14, GREY, "Scan with your phone camera");
     lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 42);
@@ -405,7 +801,7 @@ static void wfBuild() {
   lv_obj_set_style_text_align(n, LV_TEXT_ALIGN_CENTER, 0);
   lv_label_set_long_mode(n, LV_LABEL_LONG_DOT);
   lv_obj_align(n, LV_ALIGN_CENTER, 0, -95);
-  lv_obj_t *st = uiLabel(wfScr, &lv_font_montserrat_16, GREY, net.status);
+  lv_obj_t *st = uiLabel(wfScr, &lv_font_montserrat_16, GREY, wfStatusText());
   lv_obj_align(st, LV_ALIGN_CENTER, 0, -58);
   lv_obj_t *b1 = uiButton(wfScr, net.ssid[0] ? "Change network" : "Set up Wi-Fi", dim(GREEN), GREEN, 300, 60, wfSetup, nullptr);
   lv_obj_align(b1, LV_ALIGN_CENTER, 0, 5);
@@ -418,7 +814,7 @@ static void wfBuild() {
 }
 
 static void wfTimer(lv_timer_t *) {
-  if (net.portalActive != wfShowingPortal || strcmp(wfLastStatus, net.status)) wfBuild();
+  if (net.portalActive != wfShowingPortal || strcmp(wfLastStatus, wfStatusText())) wfBuild();
   hwKeepAwake(net.portalActive);
 }
 
@@ -438,11 +834,22 @@ static const uint16_t TIMEOUTS[] = {10, 15, 30, 60};
 static const uint8_t LEVELS[] = {64, 128, 191, 255};   // 25/50/75/100 %
 
 struct StRow { lv_obj_t *value; };
-static StRow stBright, stTimeoutRow;
+static StRow stBright, stTimeoutRow, stGoalRow;
 
 static void stShow() {
   lv_label_set_text_fmt(stBright.value, "%d%%", (cfg.brightness * 100 + 127) / 255);
   lv_label_set_text_fmt(stTimeoutRow.value, "%u s", (unsigned)cfg.screenTimeoutS);
+  char b[16];
+  fmtThousands(b, sizeof b, cfg.stepGoal);
+  lv_label_set_text(stGoalRow.value, b);
+}
+static void stGoal(lv_event_t *) {
+  static const uint16_t g[] = {5000, 6000, 8000, 10000, 12000, 15000};
+  int i = 0;
+  while (i < 6 && g[i] <= cfg.stepGoal) i++;
+  cfg.stepGoal = g[i % 6];
+  cfgSave();
+  stShow();
 }
 static void stBrightness(lv_event_t *) {
   int i = 0;
@@ -498,6 +905,7 @@ lv_obj_t *appSettings() {
   uiLabel(s, &lv_font_montserrat_16, GREY, "Settings");
   pill(s, "Brightness", stBrightness, &stBright.value);
   pill(s, "Screen off", stTimeout, &stTimeoutRow.value);
+  pill(s, "Step goal", stGoal, &stGoalRow.value);
   lv_obj_t *r = pill(s, "24-hour time", nullptr, nullptr);
   lv_obj_remove_flag(r, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_t *sw = lv_switch_create(r);
@@ -513,11 +921,7 @@ lv_obj_t *appSettings() {
   lv_obj_set_style_max_width(wv, 150, 0);
   stShow();
 
-  char about[160];
-  snprintf(about, sizeof about, "Firmware " FW_VERSION "\nBattery %s %d mV\nIMU %s   Touch %s   RTC %s",
-           hw.battPresent ? "" : "(none)", hw.battMv, hw.imuOk ? "ok" : "--", hw.touchOk ? "ok" : "--", hw.rtcOk ? "ok" : "--");
-  lv_obj_t *ab = uiLabel(s, &lv_font_montserrat_12, GREY, about);
-  lv_obj_set_style_text_align(ab, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_t *ab = uiLabel(s, &lv_font_montserrat_12, GREY, "Version " FW_VERSION);
   lv_obj_set_style_pad_top(ab, 12, 0);
   return s;
 }

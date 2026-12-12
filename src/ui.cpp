@@ -4,6 +4,7 @@
 // app --swipe right--> apps; crown from anywhere --> face.
 #include "watch.h"
 #include "apps.h"
+LV_FONT_DECLARE(inter_light_48);
 
 static const uint32_t ACCENTS[] = {0xFF9F0A, 0xFF453A, 0x30D158, 0x0A84FF, 0xBF5AF2, 0xFFD60A, 0x64D2FF};
 static const int N_ACCENTS = sizeof(ACCENTS) / sizeof(ACCENTS[0]);
@@ -68,6 +69,9 @@ static void transInit() {
   snapB = lv_draw_buf_create(466, 466, LV_COLOR_FORMAT_RGB565, 0);
   snapGrid = lv_draw_buf_create(466, 466, LV_COLOR_FORMAT_RGB565, 0);
   bool ok = snapA && snapB && snapGrid && snapA->header.stride == 466 * 2;
+#ifdef WATCH_SIM
+  ok = false;   // the simulator has no DMA slide: switch screens instantly
+#endif
   Serial.printf("[ui] snapshot buffers %s\n", ok ? "ok" : "FAILED");
   if (!ok) snapA = snapB = snapGrid = nullptr;
 }
@@ -169,14 +173,24 @@ void uiCrown() {
 }
 
 // ---------- Modular face ----------
-static lv_obj_t *lblDate, *lblTime, *lblAmPm, *boxTitle, *lblBatt, *barBatt, *lblBattState;
-static lv_obj_t *arcSec, *arcDay, *arcWx, *lblSec, *lblDay, *lblWx, *capWx;
+// Apple-Watch-like Modular: date top left, time top right, one big weather complication, three
+// round complications (steps, battery, rain). Labels are only touched when their text changes, so
+// a static face redraws about once a minute instead of every second.
+static lv_obj_t *lblDate, *lblTime, *wxBox, *wxIconHolder, *wxCityLbl, *wxTempLbl, *wxDescLbl, *wxHLLbl;
+static lv_obj_t *arcSteps, *arcBatt, *arcRain, *lblSteps, *lblBattV, *lblRain, *capBatt;
+static int wxIconCode = -99;
+static bool wxIconDay = true;
 static const char *DAYS[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
+static const lv_color_t GREY = lv_color_hex(0x8E8E93);
 
-static lv_obj_t *ring(lv_obj_t *scr, int cx, lv_obj_t **valueLbl, lv_obj_t **capLbl, const char *caption) {
+static void setText(lv_obj_t *l, const char *t) {
+  if (strcmp(lv_label_get_text(l), t)) lv_label_set_text(l, t);
+}
+
+static lv_obj_t *ring(lv_obj_t *scr, int cx, lv_color_t c, lv_obj_t **valueLbl, lv_obj_t **capLbl, const char *caption) {
   lv_obj_t *a = lv_arc_create(scr);
-  lv_obj_set_size(a, 84, 84);
-  lv_obj_set_pos(a, cx - 42, 318);
+  lv_obj_set_size(a, 88, 88);
+  lv_obj_set_pos(a, cx - 44, 314);
   lv_arc_set_bg_angles(a, 0, 360);
   lv_arc_set_rotation(a, 270);
   lv_arc_set_range(a, 0, 100);
@@ -184,11 +198,13 @@ static lv_obj_t *ring(lv_obj_t *scr, int cx, lv_obj_t **valueLbl, lv_obj_t **cap
   lv_obj_remove_flag(a, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_set_style_arc_width(a, 7, LV_PART_MAIN);
   lv_obj_set_style_arc_width(a, 7, LV_PART_INDICATOR);
-  lv_obj_set_style_arc_color(a, lv_color_hex(0x2C2C2E), LV_PART_MAIN);
+  lv_obj_set_style_arc_rounded(a, true, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_color(a, lv_color_mix(c, lv_color_black(), 70), LV_PART_MAIN);
+  lv_obj_set_style_arc_color(a, c, LV_PART_INDICATOR);
   *valueLbl = uiLabel(a, &lv_font_montserrat_20, lv_color_white(), "");
-  lv_obj_align(*valueLbl, LV_ALIGN_CENTER, 0, -4);
-  lv_obj_t *cap = uiLabel(a, &lv_font_montserrat_10, lv_color_hex(0x8E8E93), caption);
-  lv_obj_align(cap, LV_ALIGN_CENTER, 0, 16);
+  lv_obj_align(*valueLbl, LV_ALIGN_CENTER, 0, -5);
+  lv_obj_t *cap = uiLabel(a, &lv_font_montserrat_10, c, caption);
+  lv_obj_align(cap, LV_ALIGN_CENTER, 0, 15);
   if (capLbl) *capLbl = cap;
   return a;
 }
@@ -197,9 +213,7 @@ static void applyAnalogAccent();
 static void applyAccent() {
   applyAnalogAccent();
   lv_obj_set_style_text_color(lblDate, accentColor(), 0);
-  lv_obj_set_style_text_color(boxTitle, accentColor(), 0);
-  lv_obj_set_style_bg_color(barBatt, accentColor(), LV_PART_INDICATOR);
-  lv_obj_set_style_arc_color(arcSec, accentColor(), LV_PART_INDICATOR);
+  lv_obj_set_style_text_color(wxCityLbl, accentColor(), 0);
 }
 
 static void faceTap(lv_event_t *) {
@@ -213,44 +227,46 @@ static void buildFace() {
   lv_obj_add_event_cb(scrFace, faceTap, LV_EVENT_SHORT_CLICKED, NULL);   // long press switches face
 
   lblDate = uiLabel(scrFace, &lv_font_montserrat_20, accentColor(), "");
-  lv_obj_set_pos(lblDate, 84, 80);
-  lblTime = uiLabel(scrFace, &lv_font_montserrat_48, lv_color_white(), "");
-  lv_obj_align(lblTime, LV_ALIGN_TOP_RIGHT, -80, 58);
-  lblAmPm = uiLabel(scrFace, &lv_font_montserrat_12, lv_color_hex(0x8E8E93), "");
-  lv_obj_align(lblAmPm, LV_ALIGN_TOP_RIGHT, -80, 112);
+  lv_obj_set_pos(lblDate, 86, 84);
+  lblTime = uiLabel(scrFace, &inter_light_48, lv_color_white(), "");
+  lv_obj_align(lblTime, LV_ALIGN_TOP_RIGHT, -78, 62);
 
-  lv_obj_t *box = lv_obj_create(scrFace);
-  lv_obj_set_size(box, 330, 170);
-  lv_obj_align(box, LV_ALIGN_TOP_MID, 0, 130);
-  lv_obj_set_style_bg_color(box, lv_color_hex(0x1C1C1E), 0);
-  lv_obj_set_style_border_width(box, 0, 0);
-  lv_obj_set_style_radius(box, 26, 0);
-  lv_obj_set_style_pad_all(box, 18, 0);
-  lv_obj_remove_flag(box, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
+  wxBox = lv_obj_create(scrFace);
+  lv_obj_set_size(wxBox, 340, 160);
+  lv_obj_align(wxBox, LV_ALIGN_TOP_MID, 0, 136);
+  lv_obj_set_style_bg_color(wxBox, lv_color_hex(0x1C1C1E), 0);
+  lv_obj_set_style_border_width(wxBox, 0, 0);
+  lv_obj_set_style_radius(wxBox, 28, 0);
+  lv_obj_set_style_pad_all(wxBox, 0, 0);
+  lv_obj_remove_flag(wxBox, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
+  lv_obj_add_flag(wxBox, LV_OBJ_FLAG_EVENT_BUBBLE);
 
-  boxTitle = uiLabel(box, &lv_font_montserrat_16, accentColor(), "BATTERY");
-  lblBatt = uiLabel(box, &lv_font_montserrat_48, lv_color_white(), "");
-  lv_obj_align(lblBatt, LV_ALIGN_TOP_LEFT, 0, 24);
-  lblBattState = uiLabel(box, &lv_font_montserrat_16, lv_color_hex(0x8E8E93), "");
-  lv_obj_align(lblBattState, LV_ALIGN_TOP_RIGHT, 0, 4);
-  barBatt = lv_bar_create(box);
-  lv_obj_set_size(barBatt, 294, 12);
-  lv_obj_align(barBatt, LV_ALIGN_BOTTOM_MID, 0, 0);
-  lv_obj_set_style_bg_color(barBatt, lv_color_hex(0x3A3A3C), LV_PART_MAIN);
+  wxCityLbl = uiLabel(wxBox, &lv_font_montserrat_14, accentColor(), "");
+  lv_obj_set_pos(wxCityLbl, 22, 16);
+  lv_label_set_long_mode(wxCityLbl, LV_LABEL_LONG_DOT);
+  lv_obj_set_width(wxCityLbl, 220);
+  wxTempLbl = uiLabel(wxBox, &inter_light_48, lv_color_white(), "");
+  lv_obj_set_pos(wxTempLbl, 20, 36);
+  wxDescLbl = uiLabel(wxBox, &lv_font_montserrat_16, lv_color_white(), "");
+  lv_obj_set_pos(wxDescLbl, 22, 100);
+  wxHLLbl = uiLabel(wxBox, &lv_font_montserrat_14, GREY, "");
+  lv_obj_set_pos(wxHLLbl, 22, 122);
+  wxIconHolder = lv_obj_create(wxBox);
+  lv_obj_remove_style_all(wxIconHolder);
+  lv_obj_set_size(wxIconHolder, 76, 76);
+  lv_obj_set_pos(wxIconHolder, 244, 30);
+  lv_obj_remove_flag(wxIconHolder, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
 
-  arcSec = ring(scrFace, 143, &lblSec, nullptr, "SEC");
-  arcDay = ring(scrFace, 233, &lblDay, nullptr, "DAY");
-  lv_obj_set_style_arc_color(arcDay, lv_color_hex(0x64D2FF), LV_PART_INDICATOR);
-  arcWx = ring(scrFace, 323, &lblWx, &capWx, "TEMP");
-  lv_obj_set_style_arc_color(arcWx, lv_color_hex(0xFF375F), LV_PART_INDICATOR);
-  lv_arc_set_range(arcWx, -10, 40);
+  arcSteps = ring(scrFace, 137, lv_color_hex(0x9BE22D), &lblSteps, nullptr, "STEPS");
+  arcBatt = ring(scrFace, 233, lv_color_hex(0x30D158), &lblBattV, &capBatt, "BATTERY");
+  arcRain = ring(scrFace, 329, lv_color_hex(0x64D2FF), &lblRain, nullptr, "RAIN");
 
   applyAccent();
 }
 
 
-// ---------- Analog face ("Analógica pura"): only indices, slim hands, orange seconds ----------
-static lv_obj_t *anaRoot, *anaHour, *anaMin, *anaSec, *anaDate, *anaDot;
+// ---------- Analog face: indices, slim hands, accent seconds, date, temperature and steps ----------
+static lv_obj_t *anaRoot, *anaHour, *anaMin, *anaSec, *anaDate, *anaDot, *anaTemp, *anaSteps;
 static lv_point_precise_t ptHour[2], ptMin[2], ptSec[2];
 static lv_point_precise_t ptTicks[12][2];
 
@@ -284,6 +300,10 @@ static void buildAnalog() {
   }
   anaDate = uiLabel(anaRoot, &lv_font_montserrat_28, accentColor(), "");
   lv_obj_align(anaDate, LV_ALIGN_CENTER, 105, 0);
+  anaTemp = uiLabel(anaRoot, &lv_font_montserrat_22, lv_color_white(), "");
+  lv_obj_align(anaTemp, LV_ALIGN_CENTER, 0, -100);
+  anaSteps = uiLabel(anaRoot, &lv_font_montserrat_16, lv_color_hex(0x9BE22D), "");
+  lv_obj_align(anaSteps, LV_ALIGN_CENTER, 0, 100);
   anaHour = anaLine(ptHour, 12, lv_color_white());
   anaMin = anaLine(ptMin, 8, lv_color_white());
   anaSec = anaLine(ptSec, 3, accentColor());
@@ -304,7 +324,14 @@ static void updateAnalog(const struct tm &t) {
   lv_line_set_points(anaHour, ptHour, 2);
   lv_line_set_points(anaMin, ptMin, 2);
   lv_line_set_points(anaSec, ptSec, 2);
-  lv_label_set_text_fmt(anaDate, "%d", t.tm_mday);
+  char b[24];
+  snprintf(b, sizeof b, "%d", t.tm_mday);
+  setText(anaDate, b);
+  if (net.weatherOk) snprintf(b, sizeof b, "%d°", (int)lroundf(net.temp));
+  else b[0] = 0;
+  setText(anaTemp, b);
+  fmtThousands(b, sizeof b, hw.steps);
+  setText(anaSteps, hw.steps ? b : "");
 }
 
 static void applyFaceStyle() {
@@ -331,51 +358,100 @@ static void updateFace() {
     updateAnalog(t);
     return;
   }
+  char b[40];
   if (clockNow(t)) {
-    lv_label_set_text_fmt(lblDate, "%s %d", DAYS[t.tm_wday], t.tm_mday);
+    snprintf(b, sizeof b, "%s %d", DAYS[t.tm_wday], t.tm_mday);
+    setText(lblDate, b);
     int h = t.tm_hour;
     if (!cfg.h24) { h = h % 12; if (h == 0) h = 12; }
-    lv_label_set_text_fmt(lblTime, "%d:%02d", h, t.tm_min);
-    lv_label_set_text(lblAmPm, cfg.h24 ? "" : (t.tm_hour < 12 ? "AM" : "PM"));
-    lv_arc_set_value(arcSec, t.tm_sec * 100 / 59);
-    lv_label_set_text_fmt(lblSec, "%02d", t.tm_sec);
-    int dayPct = (t.tm_hour * 60 + t.tm_min) * 100 / 1440;
-    lv_arc_set_value(arcDay, dayPct);
-    lv_label_set_text_fmt(lblDay, "%d%%", dayPct);
+    snprintf(b, sizeof b, "%d:%02d", h, t.tm_min);
+    setText(lblTime, b);
   } else {
-    lv_label_set_text(lblTime, "--:--");
+    setText(lblTime, "--:--");
   }
 
-  if (hw.battPresent) lv_label_set_text_fmt(lblBatt, "%d%%", hw.battPercent);
-  else lv_label_set_text(lblBatt, "USB");
-  lv_bar_set_value(barBatt, hw.battPresent ? hw.battPercent : 100, LV_ANIM_ON);
-  lv_label_set_text(lblBattState, !hw.battPresent ? "no battery" : hw.charging ? LV_SYMBOL_CHARGE " charging" : hw.usb ? "plugged in" : "");
-
+  // Weather complication
   if (net.weatherOk) {
-    int t10 = (int)lroundf(net.temp);
-    lv_arc_set_range(arcWx, -10, 40);
-    lv_arc_set_value(arcWx, t10);
-    lv_label_set_text_fmt(lblWx, "%d°", t10);
-    lv_label_set_text(capWx, "WEATHER");
+    setText(wxCityLbl, net.city[0] ? net.city : "WEATHER");
+    snprintf(b, sizeof b, "%d°", (int)lroundf(net.temp));
+    setText(wxTempLbl, b);
+    setText(wxDescLbl, weatherText(net.wcode));
+    snprintf(b, sizeof b, "H:%d°  L:%d°", (int)lroundf(net.tmax), (int)lroundf(net.tmin));
+    setText(wxHLLbl, b);
   } else {
-    lv_arc_set_range(arcWx, 20, 70);
-    lv_arc_set_value(arcWx, hw.chipTemp);
-    lv_label_set_text_fmt(lblWx, "%d°", hw.chipTemp);
-    lv_label_set_text(capWx, "CHIP");
+    setText(wxCityLbl, "WEATHER");
+    setText(wxTempLbl, "--");
+    setText(wxDescLbl, net.ssid[0] ? "Waiting for update" : "Set up Wi-Fi");
+    setText(wxHLLbl, "");
   }
+  const int code = net.weatherOk ? net.wcode : 3;
+  const bool day = net.weatherOk ? net.isDay : true;
+  if (code != wxIconCode || day != wxIconDay) {
+    wxIconCode = code; wxIconDay = day;
+    lv_obj_clean(wxIconHolder);
+    lv_obj_t *ic = wxIcon(wxIconHolder, code, day, 76);
+    lv_obj_set_style_opa(ic, net.weatherOk ? LV_OPA_COVER : LV_OPA_40, 0);
+  }
+
+  // Steps
+  const uint32_t st = hw.steps;
+  if (st >= 10000) snprintf(b, sizeof b, "%luK", (unsigned long)(st / 1000));
+  else if (st >= 1000) snprintf(b, sizeof b, "%lu.%luK", (unsigned long)(st / 1000), (unsigned long)(st / 100 % 10));
+  else snprintf(b, sizeof b, "%lu", (unsigned long)st);
+  setText(lblSteps, b);
+  lv_arc_set_value(arcSteps, min<uint32_t>(100, st * 100 / max<uint16_t>(1, cfg.stepGoal)));
+
+  // Battery
+  const int pct = hw.battPresent ? hw.battPercent : 100;
+  if (!hw.battPresent) snprintf(b, sizeof b, LV_SYMBOL_USB);
+  else if (hw.charging) snprintf(b, sizeof b, LV_SYMBOL_CHARGE "%d", pct);
+  else snprintf(b, sizeof b, "%d", pct);
+  setText(lblBattV, b);
+  lv_arc_set_value(arcBatt, pct);
+  const lv_color_t bc = hw.battPresent && !hw.charging && pct <= 20 ? lv_color_hex(0xFF453A) : lv_color_hex(0x30D158);
+  if (!lv_color_eq(lv_obj_get_style_arc_color(arcBatt, LV_PART_INDICATOR), bc)) {
+    lv_obj_set_style_arc_color(arcBatt, bc, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(arcBatt, lv_color_mix(bc, lv_color_black(), 70), LV_PART_MAIN);
+    lv_obj_set_style_text_color(capBatt, bc, 0);
+  }
+
+  // Chance of rain today
+  if (net.weatherOk) snprintf(b, sizeof b, "%d%%", net.rainPct);
+  else strcpy(b, "--");
+  setText(lblRain, b);
+  lv_arc_set_value(arcRain, net.weatherOk ? net.rainPct : 0);
 }
 
 // ---------- App honeycomb ----------
-struct AppDef { const char *name; const char *icon; uint32_t color; lv_obj_t *(*build)(); };
+// Icons are either a symbol or a small drawing (art) on a coloured disc.
+static void artWeather(lv_obj_t *b, int sz) { lv_obj_center(wxIcon(b, 2, true, sz * 62 / 100)); }
+static void artSteps(lv_obj_t *b, int sz) {
+  lv_obj_t *a = lv_arc_create(b);
+  const int d = sz * 64 / 100;
+  lv_obj_set_size(a, d, d);
+  lv_obj_center(a);
+  lv_arc_set_bg_angles(a, 0, 360);
+  lv_arc_set_rotation(a, 270);
+  lv_arc_set_angles(a, 0, 270);
+  lv_obj_remove_style(a, NULL, LV_PART_KNOB);
+  const int w = max(3, sz * 13 / 100);
+  lv_obj_set_style_arc_width(a, w, LV_PART_MAIN);
+  lv_obj_set_style_arc_width(a, w, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_rounded(a, true, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_color(a, lv_color_hex(0x2E4A12), LV_PART_MAIN);
+  lv_obj_set_style_arc_color(a, lv_color_hex(0x9BE22D), LV_PART_INDICATOR);
+}
+
+struct AppDef { const char *name; const char *icon; uint32_t color; lv_obj_t *(*build)(); void (*art)(lv_obj_t *, int); };
 static const AppDef APPS[] = {
-    {"Stopwatch", LV_SYMBOL_PLAY, 0xFF9F0A, appStopwatch},
-    {"Timer", LV_SYMBOL_BELL, 0xFF9F0A, appTimer},
-    {"Calculator", "+-", 0x636366, appCalculator},
-    {"Weather", LV_SYMBOL_IMAGE, 0x0A84FF, appWeather},
-    {"Flashlight", LV_SYMBOL_EYE_OPEN, 0xF2F2F7, appFlashlight},
-    {"Wi-Fi", LV_SYMBOL_WIFI, 0x30D158, appWifi},
-    {"Settings", LV_SYMBOL_SETTINGS, 0x8E8E93, appSettings},
-    {"Motion", LV_SYMBOL_SHUFFLE, 0xFA114F, appMotion},
+    {"Steps", "", 0x1C1C1E, appSteps, artSteps},
+    {"Weather", "", 0x1E78E6, appWeather, artWeather},
+    {"Timer", LV_SYMBOL_BELL, 0xFF9F0A, appTimer, nullptr},
+    {"Stopwatch", LV_SYMBOL_PLAY, 0xFF9F0A, appStopwatch, nullptr},
+    {"Calculator", "+-", 0x636366, appCalculator, nullptr},
+    {"Flashlight", LV_SYMBOL_EYE_OPEN, 0xF2F2F7, appFlashlight, nullptr},
+    {"Wi-Fi", LV_SYMBOL_WIFI, 0x30D158, appWifi, nullptr},
+    {"Settings", LV_SYMBOL_SETTINGS, 0x8E8E93, appSettings, nullptr},
 };
 
 static void appTap(lv_event_t *e) {
@@ -410,6 +486,7 @@ static void renderSprites() {
       lv_obj_set_style_text_font(lv_obj_get_child(b, 0),
                                  sz >= 72 ? &lv_font_montserrat_28 : sz >= 54 ? &lv_font_montserrat_20 : sz >= 34 ? &lv_font_montserrat_14 : &lv_font_montserrat_12, 0);
       lv_obj_center(b);
+      if (APPS[i].art) APPS[i].art(b, sz);
       lv_obj_update_layout(box);
       // Render with LVGL's own buffer, then move it to PSRAM: 216 small buffers would otherwise eat
       // the internal RAM Wi-Fi needs (that crashed the watch in a boot loop).
@@ -419,14 +496,20 @@ static void renderSprites() {
         lv_draw_buf_destroy(tmpBuf);
         tmpBuf = nullptr;
       }
+#ifndef WATCH_SIM   // the simulator window uses plain RGB565
       if (tmpBuf) lv_draw_sw_rgb565_swap(tmpBuf->data, tmpBuf->header.h * tmpBuf->header.stride / 2);
+#endif
       if (tmpBuf) {
         const lv_image_header_t &h = tmpBuf->header;
         lv_draw_buf_t *db = (lv_draw_buf_t *)heap_caps_calloc(1, sizeof(lv_draw_buf_t), MALLOC_CAP_SPIRAM);
         void *px = heap_caps_malloc(tmpBuf->data_size, MALLOC_CAP_SPIRAM);
         if (db && px) {
           memcpy(px, tmpBuf->data, tmpBuf->data_size);
+#ifdef WATCH_SIM
+          lv_draw_buf_init(db, h.w, h.h, LV_COLOR_FORMAT_RGB565, h.stride, px, tmpBuf->data_size);
+#else
           lv_draw_buf_init(db, h.w, h.h, LV_COLOR_FORMAT_RGB565_SWAPPED, h.stride, px, tmpBuf->data_size);
+#endif
           sprites[i][k] = db;
         } else {
           heap_caps_free(px); heap_caps_free(db);
@@ -478,11 +561,17 @@ static void combRender() {
     sp[n++] = {(int16_t)(cx - sz / 2), (int16_t)(cy - sz / 2), (int16_t)sz, (int16_t)b->header.h,
                (uint16_t)(b->header.stride / 2), (const uint16_t *)b->data};
   }
+#ifdef WATCH_SIM
+  (void)n;
+  void combSyncLvgl();
+  combSyncLvgl();   // no DMA sprite path in the simulator: move the real objects instead
+#else
   dispSprites(sp, n);
+#endif
   combDirty = false;
 }
 
-static void combSyncLvgl() {   // move the real (tappable) objects to where the comb stopped
+void combSyncLvgl() {   // move the real (tappable) objects to where the comb stopped
   const int off = (int)lroundf(combOff);
   for (int i = 0; i < N_APPS; i++) {
     const int cy = combY[i] - off;
@@ -582,7 +671,9 @@ static void buildGrid() {
 }
 
 // ---------- Control Center ----------
-static lv_obj_t *ccBatt, *ccStatus, *ccSlider;
+// Round toggles like a watch: tinted when on. No status text: the sync button spins while busy.
+static lv_obj_t *ccBatt, *ccSlider, *ccWifiBtn, *ccSyncBtn;
+static bool ccShownBusy = false, ccShownWifi = false;
 
 static void ccBrightness(lv_event_t *e) {
   cfg.brightness = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
@@ -593,43 +684,57 @@ static void ccBrightness(lv_event_t *e) {
 static void ccFlash(lv_event_t *) { uiOpenApp(appFlashlight()); }
 static void ccWifi(lv_event_t *) { uiOpenApp(appWifi()); }
 static void ccSync(lv_event_t *) { netRequestSync(); }
+static void ccSettings(lv_event_t *) { uiOpenApp(appSettings()); }
+
+static lv_obj_t *ccToggle(const char *sym, int x, int y, lv_event_cb_t cb) {
+  lv_obj_t *b = uiButton(scrCC, sym, lv_color_hex(0x2C2C2E), lv_color_white(), 88, 88, cb, nullptr);
+  lv_obj_set_style_bg_color(b, lv_color_hex(0x48484A), LV_STATE_PRESSED);
+  lv_obj_set_style_text_font(lv_obj_get_child(b, 0), &lv_font_montserrat_26, 0);
+  lv_obj_align(b, LV_ALIGN_CENTER, x, y);
+  return b;
+}
+
+static void ccPaint() {
+  ccShownBusy = netBusy();
+  ccShownWifi = net.ssid[0] != 0;
+  lv_obj_set_style_bg_color(ccWifiBtn, ccShownWifi ? lv_color_hex(0x0A84FF) : lv_color_hex(0x2C2C2E), 0);
+  lv_obj_set_style_bg_color(ccSyncBtn, ccShownBusy ? lv_color_hex(0x30D158) : lv_color_hex(0x2C2C2E), 0);
+}
 
 static void buildCC() {
   scrCC = uiScreen();
   lv_obj_set_style_bg_color(scrCC, lv_color_hex(0x0B0B0C), 0);
-  ccBatt = uiLabel(scrCC, &lv_font_montserrat_28, lv_color_white(), "");
-  lv_obj_align(ccBatt, LV_ALIGN_TOP_MID, 0, 70);
-  ccStatus = uiLabel(scrCC, &lv_font_montserrat_14, lv_color_hex(0x8E8E93), "");
-  lv_obj_align(ccStatus, LV_ALIGN_TOP_MID, 0, 108);
+  ccBatt = uiLabel(scrCC, &lv_font_montserrat_20, lv_color_white(), "");
+  lv_obj_align(ccBatt, LV_ALIGN_TOP_MID, 0, 62);
 
-  lv_obj_t *b1 = uiButton(scrCC, LV_SYMBOL_EYE_OPEN, lv_color_hex(0x2C2C2E), lv_color_white(), 80, 80, ccFlash, nullptr);
-  lv_obj_align(b1, LV_ALIGN_CENTER, -100, -20);
-  lv_obj_t *b2 = uiButton(scrCC, LV_SYMBOL_WIFI, lv_color_hex(0x2C2C2E), lv_color_white(), 80, 80, ccWifi, nullptr);
-  lv_obj_align(b2, LV_ALIGN_CENTER, 0, -20);
-  lv_obj_t *b3 = uiButton(scrCC, LV_SYMBOL_REFRESH, lv_color_hex(0x2C2C2E), lv_color_white(), 80, 80, ccSync, nullptr);
-  lv_obj_align(b3, LV_ALIGN_CENTER, 100, -20);
+  ccToggle(LV_SYMBOL_EYE_OPEN, -100, -54, ccFlash);
+  ccWifiBtn = ccToggle(LV_SYMBOL_WIFI, 0, -54, ccWifi);
+  ccSyncBtn = ccToggle(LV_SYMBOL_REFRESH, 100, -54, ccSync);
+  ccToggle(LV_SYMBOL_SETTINGS, 0, 46, ccSettings);
 
-  lv_obj_t *sun = uiLabel(scrCC, &lv_font_montserrat_16, lv_color_hex(0x8E8E93), "Brightness");
-  lv_obj_align(sun, LV_ALIGN_CENTER, 0, 60);
   ccSlider = lv_slider_create(scrCC);
-  lv_obj_set_size(ccSlider, 280, 28);
-  lv_obj_align(ccSlider, LV_ALIGN_CENTER, 0, 100);
+  lv_obj_set_size(ccSlider, 260, 44);
+  lv_obj_align(ccSlider, LV_ALIGN_CENTER, 0, 136);
   lv_slider_set_range(ccSlider, 10, 255);
   lv_slider_set_value(ccSlider, cfg.brightness, LV_ANIM_OFF);
   lv_obj_set_style_bg_color(ccSlider, lv_color_hex(0x2C2C2E), LV_PART_MAIN);
   lv_obj_set_style_bg_color(ccSlider, lv_color_white(), LV_PART_INDICATOR);
+  lv_obj_set_style_radius(ccSlider, 22, LV_PART_MAIN);
+  lv_obj_set_style_radius(ccSlider, 22, LV_PART_INDICATOR);
   lv_obj_set_style_bg_opa(ccSlider, LV_OPA_TRANSP, LV_PART_KNOB);
   lv_obj_add_event_cb(ccSlider, ccBrightness, LV_EVENT_VALUE_CHANGED, nullptr);
   lv_obj_add_event_cb(ccSlider, ccBrightness, LV_EVENT_RELEASED, nullptr);
-
-  lv_obj_t *hint = uiLabel(scrCC, &lv_font_montserrat_12, lv_color_hex(0x48484A), LV_SYMBOL_DOWN " swipe down to close");
-  lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -60);
+  lv_obj_t *sun = uiLabel(ccSlider, &lv_font_montserrat_16, lv_color_hex(0x636366), LV_SYMBOL_EYE_OPEN);
+  lv_obj_align(sun, LV_ALIGN_RIGHT_MID, -16, 0);
+  ccPaint();
 }
 
 static void updateCC() {
-  if (hw.battPresent) lv_label_set_text_fmt(ccBatt, "%s %d%%", hw.charging ? LV_SYMBOL_CHARGE : LV_SYMBOL_BATTERY_FULL, hw.battPercent);
-  else lv_label_set_text(ccBatt, LV_SYMBOL_USB " USB power");
-  lv_label_set_text(ccStatus, net.status);
+  char b[32];
+  if (hw.battPresent) snprintf(b, sizeof b, "%s %d%%", hw.charging ? LV_SYMBOL_CHARGE : LV_SYMBOL_BATTERY_FULL, hw.battPercent);
+  else snprintf(b, sizeof b, LV_SYMBOL_USB "  Plugged in");
+  setText(ccBatt, b);
+  if (netBusy() != ccShownBusy || (net.ssid[0] != 0) != ccShownWifi) ccPaint();
 }
 
 // ---------- entry points ----------
@@ -652,6 +757,7 @@ void uiDebugCmd(char c) {
     case 'g': go(scrGrid, view == V_APP ? -1 : 1, 0, V_GRID); break;
     case 'u': go(scrCC, 0, 1, V_CC); break;
     case 'm': uiOpenApp(appMotion()); break;
+    case 'S': uiOpenApp(appSteps()); break;
     case 'c': uiOpenApp(appCalculator()); break;
     case 's': uiOpenApp(appSettings()); break;
     case 'y': netRequestSync(); break;   // force a Wi-Fi sync

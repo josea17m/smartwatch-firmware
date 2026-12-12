@@ -5,6 +5,8 @@
 #include <Wire.h>
 #include <Preferences.h>
 #include <sys/time.h>
+#include <esp_sleep.h>
+#include <driver/gpio.h>
 #include "disp.h"
 #define XPOWERS_CHIP_AXP2101
 #include <XPowersLib.h>
@@ -15,6 +17,8 @@
 #define TOUCH_INT 11
 #define TOUCH_RST 40
 #define BTN_BOOT 0
+#define IMU_INT2 21   // QMI8658 INT2, wired straight to a GPIO (INT1 goes through the TCA9554 expander)
+#define PA_CTRL 46    // NS4150B speaker amplifier enable, active high (Waveshare BSP)
 #define W DISP_W
 #define H DISP_H
 
@@ -40,10 +44,13 @@ void cfgLoad() {
   p.begin("watch", true);
   cfg.brightness = p.getUChar("bri", 200);
   cfg.screenTimeoutS = p.getUShort("tmo", 15);
-  cfg.h24 = p.getBool("h24", true);
+  cfg.h24 = p.getBool("h24", false);
+  cfg.stepGoal = p.getUShort("goal", 8000);
+  const uint8_t ver = p.getUChar("cfgv", 1);
   cfg.accent = p.getUChar("acc", 0);
   cfg.face = p.getUChar("face", 0);
   p.end();
+  if (ver < 2) { cfg.h24 = false; cfgSave(); }   // v0.3: the user asked for 12-hour time
 }
 
 void cfgSave() {
@@ -54,6 +61,8 @@ void cfgSave() {
   p.putBool("h24", cfg.h24);
   p.putUChar("acc", cfg.accent);
   p.putUChar("face", cfg.face);
+  p.putUShort("goal", cfg.stepGoal);
+  p.putUChar("cfgv", 2);
   p.end();
 }
 
@@ -126,9 +135,23 @@ static void pmuInit() {
   pmu.enableBattVoltageMeasure();
   pmu.enableVbusVoltageMeasure();
   pmu.enableTemperatureMeasure();
+  pmu.disableTSPinMeasure();   // no battery thermistor; Waveshare's own example does the same
   pmu.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
   pmu.clearIrqStatus();
   pmu.enableIRQ(XPOWERS_AXP2101_PKEY_SHORT_IRQ);
+  // Charge current: the chip comes up at 200 mA. The EEMB LP402535 (~320 mAh) allows up to 1C, and the
+  // user chose 300 mA (~0.94C) for faster charging (~75 min instead of ~2 h). The battery has no
+  // thermistor, so only the AXP2101's die-temperature limit backs this off.
+  const uint8_t cur = pmu.getChargerConstantCurr();
+  pmu.setChargerConstantCurr(XPOWERS_AXP2101_CHG_CUR_300MA);
+  Serial.printf("[pmu] charge current step %u -> %u (8 = 200 mA, 9 = 300 mA)\n", cur, pmu.getChargerConstantCurr());
+  // Rail map for future power work (Waveshare documents none of them): logged, never changed.
+  Serial.printf("[pmu] rails mV: DC1 %d/%d DC2 %d/%d DC3 %d/%d DC4 %d/%d DC5 %d/%d ALDO %d/%d %d/%d %d/%d %d/%d BLDO %d/%d %d/%d CPUS %d/%d DLDO %d/%d %d/%d\n",
+                pmu.isEnableDC1(), pmu.getDC1Voltage(), pmu.isEnableDC2(), pmu.getDC2Voltage(), pmu.isEnableDC3(), pmu.getDC3Voltage(),
+                pmu.isEnableDC4(), pmu.getDC4Voltage(), pmu.isEnableDC5(), pmu.getDC5Voltage(),
+                pmu.isEnableALDO1(), pmu.getALDO1Voltage(), pmu.isEnableALDO2(), pmu.getALDO2Voltage(), pmu.isEnableALDO3(), pmu.getALDO3Voltage(),
+                pmu.isEnableALDO4(), pmu.getALDO4Voltage(), pmu.isEnableBLDO1(), pmu.getBLDO1Voltage(), pmu.isEnableBLDO2(), pmu.getBLDO2Voltage(),
+                pmu.isEnableCPUSLDO(), pmu.getCPUSLDOVoltage(), pmu.isEnableDLDO1(), pmu.getDLDO1Voltage(), pmu.isEnableDLDO2(), pmu.getDLDO2Voltage());
 }
 
 static void pmuRead() {
@@ -141,6 +164,21 @@ static void pmuRead() {
   hw.chipTemp = (int)pmu.getTemperature();
 }
 
+static bool dimmed = false;
+#define DIM_AFTER_MS 8000   // like a watch: dim after a few seconds without touch, full brightness on touch
+
+// ---------- motion: step counter + raise to wake ----------
+// The QMI8658 counts steps by itself and raises INT2 (GPIO21) on any motion or every 4 steps, so with
+// the screen off the CPU can sleep ~1 s at a time and only samples the accelerometer quickly (every
+// 50 ms) for 1.5 s after the IMU reports movement. The INT line toggles instead of pulsing a fixed
+// level (SensorLib's examples say the same), so wake-up is "level differs from before sleep".
+static bool imuIntOk = false;               // INT2 seen working at boot (data-ready self-test)
+static uint32_t lastMotionMs = 0;
+RTC_NOINIT_ATTR static uint32_t stepsMagic, stepsDayKey, stepsBase;   // survive a software reset
+static uint32_t stepsChipStart = 0;
+
+static uint32_t dayKey(const struct tm &t) { return (t.tm_year + 1900) * 1000 + t.tm_yday; }
+
 static void imuInit() {
   for (uint8_t addr : {(uint8_t)QMI8658_L_SLAVE_ADDRESS, (uint8_t)QMI8658_H_SLAVE_ADDRESS}) {
     if (imu.begin(Wire, addr, hw.i2cSda, hw.i2cScl)) { hw.imuOk = true; break; }
@@ -148,34 +186,170 @@ static void imuInit() {
   if (!hw.imuOk) return;
   imu.configAccelerometer(SensorQMI8658::ACC_RANGE_4G, SensorQMI8658::ACC_ODR_62_5Hz, SensorQMI8658::LPF_MODE_0);
   imu.enableAccelerometer();
+
+  // Self-test: route data-ready (62.5 Hz) to INT2 and count edges on GPIO21 for 100 ms.
+  pinMode(IMU_INT2, INPUT);
+  imu.enableINT(SensorQMI8658::INTERRUPT_PIN_2, true);
+  imu.enableDataReadyINT(true);
+  int edges = 0, prev = digitalRead(IMU_INT2);
+  for (uint32_t t0 = millis(); millis() - t0 < 100;) {
+    int v = digitalRead(IMU_INT2);
+    if (v != prev) { edges++; prev = v; }
+    delayMicroseconds(200);
+  }
+  imu.enableDataReadyINT(false);
+  imuIntOk = edges >= 4;
+
+  // Step counter, tuned like SensorLib's example for ~62.5 Hz (windows are in samples).
+  imu.configPedometer(50, 200, 100, 200, 20, 10, 0, 4);
+  // Any motion on any axis: 80 mg slope for 2 samples. No-motion is not used (thresholds unused).
+  imu.configMotion(SensorQMI8658::ANY_MOTION_EN_X | SensorQMI8658::ANY_MOTION_EN_Y | SensorQMI8658::ANY_MOTION_EN_Z,
+                   80, 80, 80, 2, 1, 1, 1, 1, 1, 1);
+  imu.enablePedometer(SensorQMI8658::INTERRUPT_PIN_2);
+  imu.enableMotionDetect(SensorQMI8658::INTERRUPT_PIN_2);
+  Serial.printf("[imu] INT2 self-test %d edges -> %s\n", edges, imuIntOk ? "interrupt wake" : "polling fallback");
+
+  // Steps today = what the chip counted since boot + what was counted earlier today (kept in RTC RAM).
+  stepsChipStart = imu.getPedometerCounter();
+  if (stepsMagic != 0x57E95u) { stepsMagic = 0x57E95u; stepsDayKey = 0; stepsBase = 0; }
 }
 
-// Raise-to-wake: screen-facing axis goes from sideways to dominant.
+static void stepsUpdate() {
+  if (!hw.imuOk) return;
+  struct tm t;
+  if (!clockNow(t)) return;
+  const uint32_t chip = imu.getPedometerCounter();
+  const uint32_t key = dayKey(t);
+  if (key != stepsDayKey) {   // new day (or first valid clock): start from zero
+    stepsDayKey = key; stepsBase = 0; stepsChipStart = chip;
+    memset(hw.stepsHour, 0, sizeof hw.stepsHour);
+  }
+  const uint32_t today = stepsBase + (chip >= stepsChipStart ? chip - stepsChipStart : 0);
+  static bool first = true;   // after a reset the per-hour split is unknown: don't pile it on this hour
+  if (today > hw.steps && !first) hw.stepsHour[t.tm_hour] += today - hw.steps;
+  first = false;
+  hw.steps = today;
+  // keep the running total in RTC RAM so a reset (flashing, crash) does not lose today's steps
+  stepsBase = today; stepsChipStart = chip;
+}
+
+// Raise to wake: the screen turns from sideways (arm hanging, typing...) to facing up within ~1.5 s
+// and stays there for two samples. Samples carry timestamps, so polling at 50 ms or 100 ms both work.
+struct RaiseSample { uint32_t t; float face; };
+static RaiseSample raiseHist[32];
+static uint8_t raiseN = 0, raiseHead = 0;
+static void raiseReset() { raiseN = 0; raiseHead = 0; }
+
 static bool raiseDetected() {
   if (!hw.imuOk) return false;
-  static float hist[8] = {0};
-  static uint8_t idx = 0;
   float x, y, z;
-  if (!imu.getDataReady() || !imu.getAccelerometer(x, y, z)) return false;
-  float mag = sqrtf(x * x + y * y + z * z);
-  if (mag < 0.5f) return false;
-  float face = fabsf(z) / mag;
-  float old = hist[idx];
-  hist[idx] = face; idx = (idx + 1) % 8;   // ~0.8 s of history at 100 ms
-  return face > 0.85f && old < 0.55f;
+  if (!imu.getAccelerometer(x, y, z)) return false;
+  const float mag = sqrtf(x * x + y * y + z * z);
+  if (mag < 0.6f || mag > 1.6f) return false;   // free fall / shaking: not a deliberate glance
+  const uint32_t now = millis();
+  const float face = fabsf(z) / mag;
+  raiseHist[raiseHead] = {now, face};
+  raiseHead = (raiseHead + 1) % 32;
+  if (raiseN < 32) raiseN++;
+  if (face < 0.78f || raiseN < 3) return false;
+  const RaiseSample &prev = raiseHist[(raiseHead + 30) % 32];   // the sample before this one
+  if (prev.face < 0.78f || now - prev.t > 600) return false;   // 600: also works at the slow 500 ms sampling
+  float lowest = 1;
+  for (uint8_t i = 0; i < raiseN; i++) {
+    const RaiseSample &r = raiseHist[i];
+    const uint32_t age = now - r.t;
+    if (age >= 100 && age <= 1500 && r.face < lowest) lowest = r.face;
+  }
+  return lowest <= 0.5f;
 }
 
 // ---------- display ----------
-void hwSetBrightness(uint8_t v) { if (screenOn) dispBrightness(v); }
+void hwSetBrightness(uint8_t v) { if (screenOn) { dimmed = false; dispBrightness(v); } }
 void hwKeepAwake(bool on) { keepAwake = on; hwPoke(); }
 void hwPoke() { lastInteraction = millis(); }
 
-static void screenSet(bool on) {
+// Screen off: CPU 80 MHz (the SPI/I2C clocks come from the 80 MHz APB, so nothing else changes).
+// Screen on: 240 MHz for smooth animation.
+
+static void screenSet(bool on, const char *why) {
   if (on == screenOn) return;
   screenOn = on;
-  if (on) { dispPower(true); dispBrightness(cfg.brightness); }
-  else { dispBrightness(0); dispPower(false); }
+  Serial.printf("[screen] %s (%s)\n", on ? "on" : "off", why);
+  lv_display_t *d = lv_display_get_default();
+  dimmed = false;
+  if (on) {
+    setCpuFrequencyMhz(240);
+    dispPower(true); dispBrightness(cfg.brightness);
+    lv_display_enable_invalidation(d, true);
+    lv_obj_invalidate(lv_screen_active());   // redraw whatever changed while it was dark
+  } else {
+    dispBrightness(0); dispPower(false);
+    raiseReset();
+    lv_display_enable_invalidation(d, false);   // no rendering while nobody can see it
+    Serial.flush();
+    setCpuFrequencyMhz(80);
+  }
   hwPoke();
+}
+
+// ---------- light sleep while the screen is off ----------
+// Between checks the CPU sits in light sleep. Wake sources: touch INT (low), BOOT button (low), the IMU
+// INT2 line changing level, and a timer: 1 s normally (power key + alarms), 50 ms while the IMU says the
+// watch is moving (to catch a raise quickly), 100 ms if the IMU interrupt is not available.
+// Never while on USB (the USB serial would drop) or while the net task has work.
+static uint32_t napMsTotal = 0, napWakes = 0;
+static void IRAM_ATTR touchIsr();
+static uint32_t napPeriodMs() {
+  if (!imuIntOk) return 100;
+  return millis() - lastMotionMs < 1500 ? 50 : 500;   // 500 ms: the power key (polled over I2C) stays responsive
+}
+static void lightNap() {
+  dispWaitIdle();
+  Serial.flush();
+  if (hw.touchOk) detachInterrupt(digitalPinToInterrupt(TOUCH_INT));
+  gpio_wakeup_enable((gpio_num_t)TOUCH_INT, GPIO_INTR_LOW_LEVEL);
+  gpio_wakeup_enable((gpio_num_t)BTN_BOOT, GPIO_INTR_LOW_LEVEL);
+  const int imuLevel = digitalRead(IMU_INT2);
+  if (imuIntOk) gpio_wakeup_enable((gpio_num_t)IMU_INT2, imuLevel ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
+  esp_sleep_enable_gpio_wakeup();
+  esp_sleep_enable_timer_wakeup(napPeriodMs() * 1000ULL);
+  const int64_t t0 = esp_timer_get_time();
+  esp_light_sleep_start();
+  napMsTotal += (esp_timer_get_time() - t0) / 1000;
+  napWakes++;
+  gpio_wakeup_disable((gpio_num_t)TOUCH_INT);
+  gpio_wakeup_disable((gpio_num_t)BTN_BOOT);
+  if (imuIntOk) {
+    gpio_wakeup_disable((gpio_num_t)IMU_INT2);
+    if (digitalRead(IMU_INT2) != imuLevel) lastMotionMs = millis();
+  }
+  if (hw.touchOk) attachInterrupt(digitalPinToInterrupt(TOUCH_INT), touchIsr, FALLING);
+}
+
+// Battery log: one sample a minute for the last 12 h, dumped with the serial command 'B'.
+struct BattSample { uint16_t minute, mv; uint8_t pct, sleptPct; bool usb, screen; uint16_t wakes; };
+static BattSample *battLog = nullptr;   // PSRAM: internal RAM is reserved for Wi-Fi/TLS
+static uint16_t battLogN = 0, battLogHead = 0;
+static void battLogTick() {
+  static uint32_t lastMs = 0, lastNap = 0, lastWakes = 0;
+  const uint32_t now = millis();
+  if (!battLog) battLog = (BattSample *)heap_caps_calloc(720, sizeof(BattSample), MALLOC_CAP_SPIRAM);
+  if (!battLog || (lastMs && now - lastMs < 60000)) return;
+  const uint32_t span = lastMs ? now - lastMs : 1;
+  BattSample s = {(uint16_t)(now / 60000), (uint16_t)hw.battMv, (uint8_t)hw.battPercent,
+                  (uint8_t)min<uint32_t>(100, (napMsTotal - lastNap) * 100 / span), hw.usb, screenOn,
+                  (uint16_t)min<uint32_t>(65535, napWakes - lastWakes)};
+  lastMs = now; lastNap = napMsTotal; lastWakes = napWakes;
+  battLog[battLogHead] = s;
+  battLogHead = (battLogHead + 1) % 720;
+  if (battLogN < 720) battLogN++;
+}
+static void battLogDump() {
+  Serial.printf("[batt] %u samples: minute mV %% slept%% usb screen wakes\n", battLogN);
+  for (uint16_t i = 0; battLog && i < battLogN; i++) {
+    const BattSample &s = battLog[(battLogHead + 720 - battLogN + i) % 720];
+    Serial.printf("[batt] %u %u %u %u %u %u %u\n", s.minute, s.mv, s.pct, s.sleptPct, s.usb, s.screen, s.wakes);
+  }
 }
 
 // ---- frame statistics (printed over serial once per second while rendering) ----
@@ -227,7 +401,7 @@ static void touchRead(lv_indev_t *, lv_indev_data_t *data) {
   } else {
     lastX = lastY = -1; stale = false; freshMs = now;
   }
-  if (down && !screenOn) { screenSet(true); swallowTouch = true; }
+  if (down && !screenOn) { screenSet(true, "touch"); swallowTouch = true; }
   static bool wasDown = false;
   if (down != wasDown) { Serial.printf("[touch] %s %d,%d\n", down ? "down" : "up", down ? x[0] : 0, down ? y[0] : 0); wasDown = down; }
   if (!down) swallowTouch = false;
@@ -251,6 +425,8 @@ void setup() {
   delay(200);
   Serial.println("[watch] boot " FW_VERSION);
   pinMode(BTN_BOOT, INPUT_PULLUP);
+  pinMode(PA_CTRL, OUTPUT);
+  digitalWrite(PA_CTRL, LOW);   // speaker amplifier off (it is unused and draws quiescent current)
   cfgLoad();
 
   i2cInit();
@@ -294,23 +470,39 @@ void loop() {
     static bool bootPrev = true;
     bool boot = digitalRead(BTN_BOOT);
     if (!boot && bootPrev) {
-      if (!screenOn) screenSet(true);
+      if (!screenOn) screenSet(true, "button");
       else { uiCrown(); hwPoke(); }
     }
     bootPrev = boot;
 
     if (hw.pmuOk) {
       pmu.getIrqStatus();
-      if (pmu.isPekeyShortPressIrq()) screenSet(!screenOn);
+      if (pmu.isPekeyShortPressIrq()) screenSet(!screenOn, "power key");
       pmu.clearIrqStatus();
     }
-    if (!screenOn && raiseDetected()) screenSet(true);
     uiTimerCheck();
+  }
+  // Raise to wake: sampled at the nap period (50 ms while moving), not on the 100 ms UI tick.
+  // The IMU INT2 line toggles on motion/steps: any change means "moving" (also caught while awake on USB).
+  static int imuLevel = -1;
+  if (imuIntOk) {
+    const int lv = digitalRead(IMU_INT2);
+    if (lv != imuLevel) { if (imuLevel >= 0) lastMotionMs = now; imuLevel = lv; }
+  }
+  if (!screenOn) {
+    static uint32_t tRaise = 0;
+    const bool moving = !imuIntOk || now - lastMotionMs < 1500;
+    if (now - tRaise >= 45 && (moving || now - tRaise >= 450)) {   // fast while moving, slow fallback otherwise
+      tRaise = now;
+      if (raiseDetected()) screenSet(true, "raise");
+    }
   }
 
   if (now - tSec >= 1000) {
     tSec = now;
     pmuRead();
+    stepsUpdate();
+    battLogTick();
     statsPrint();
     if (net.rtcNeedsWrite) { rtcWriteFromSystem(); net.rtcNeedsWrite = false; }
     uiTick();
@@ -318,7 +510,9 @@ void loop() {
 
   // Debug navigation over serial (used for FPS benchmarks): see uiDebugCmd()
   while (Serial.available()) {
-    screenSet(true); uiDebugCmd(Serial.read()); hwPoke();
+    const int c = Serial.read();
+    if (c == 'B') { battLogDump(); continue; }   // battery log, leaves the screen alone
+    screenSet(true, "serial"); uiDebugCmd(c); hwPoke();
     traceStart = millis(); traceUntil = traceStart + 240; traceFrames = 0; traceWorst = 0;   // transitions last 220 ms
   }
   if (traceUntil && (int32_t)(millis() - traceUntil) >= 0) {
@@ -328,7 +522,19 @@ void loop() {
   }
 
   // fresh millis(): lastInteraction may be newer than `now` (button/serial this iteration)
-  if (screenOn && !keepAwake && (int32_t)(millis() - lastInteraction) > (int32_t)(cfg.screenTimeoutS * 1000UL)) screenSet(false);
+  const int32_t idleMs = (int32_t)(millis() - lastInteraction);
+  if (screenOn && !keepAwake && idleMs > (int32_t)(cfg.screenTimeoutS * 1000UL)) screenSet(false, "timeout");
+  if (screenOn && !keepAwake && !dimmed && idleMs > DIM_AFTER_MS && cfg.screenTimeoutS * 1000UL > DIM_AFTER_MS + 2000) {
+    dimmed = true;   // nobody is touching it: dimmer panel, slower CPU (the face only changes once a second)
+    dispBrightness(max<int>(12, cfg.brightness / 3));
+    dispWaitIdle();
+    setCpuFrequencyMhz(80);
+  } else if (screenOn && dimmed && idleMs < DIM_AFTER_MS) {
+    dimmed = false;
+    dispWaitIdle();
+    setCpuFrequencyMhz(240);
+    dispBrightness(cfg.brightness);
+  }
 
   const uint32_t lvT0 = micros();
   uint32_t idle = (uiTransitionStep() || uiCombStep()) ? 0 : lv_timer_handler();
@@ -336,11 +542,14 @@ void loop() {
   statLoops++;
   statLoopUs += micros() - loopT0;
   const uint32_t dT0 = micros();
-  if (!screenOn) delay(30);
+  if (!screenOn) {
+    if (!hw.usb && !keepAwake && !netNeedsAwake()) lightNap();
+    else delay(30);
+  }
   else if (idle > 1) delay(min<uint32_t>(idle, 5));
   statDelayUs += micros() - dT0;
   lastLoopEnd = micros();
 }
 
 // Allow UI to wake the screen (timer alarm)
-void hwWakeScreen() { screenSet(true); }
+void hwWakeScreen() { screenSet(true, "app"); }

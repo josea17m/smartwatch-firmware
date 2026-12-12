@@ -18,4 +18,13 @@ lv_obj_t *appFlashlight();
 lv_obj_t *appWifi();
 lv_obj_t *appSettings();
 lv_obj_t *appMotion();
+lv_obj_t *appSteps();
+
+// Drawing helpers shared by the face, the app grid and the apps (apps.cpp)
+enum WxKind { WX_CLEAR, WX_PARTLY, WX_CLOUDY, WX_FOG, WX_RAIN, WX_SNOW, WX_STORM };
+WxKind wxKind(int code);
+lv_obj_t *wxIcon(lv_obj_t *p, int code, bool day, int size);   // drawn from shapes, no image assets
+void fmtThousands(char *b, size_t n, uint32_t v);               // 12345 -> "12,345"
+void fmtClock(char *b, size_t n, int minutes);                  // minutes after midnight -> "6:42 AM" / "18:42"
+lv_color_t tempColor(int f);
 void appsTick();
