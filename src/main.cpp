@@ -179,9 +179,24 @@ static uint32_t stepsChipStart = 0;
 
 static uint32_t dayKey(const struct tm &t) { return (t.tm_year + 1900) * 1000 + t.tm_yday; }
 
+static uint8_t imuAddr = 0x6B;
+static uint8_t imuReg(uint8_t r) {
+  Wire.beginTransmission(imuAddr);
+  Wire.write(r);
+  if (Wire.endTransmission(false) != 0) return 0xEE;
+  Wire.requestFrom(imuAddr, (uint8_t)1);
+  return Wire.available() ? Wire.read() : 0xEE;
+}
+static void imuWrite(uint8_t r, uint8_t v) {
+  Wire.beginTransmission(imuAddr);
+  Wire.write(r);
+  Wire.write(v);
+  Wire.endTransmission();
+}
+
 static void imuInit() {
   for (uint8_t addr : {(uint8_t)QMI8658_L_SLAVE_ADDRESS, (uint8_t)QMI8658_H_SLAVE_ADDRESS}) {
-    if (imu.begin(Wire, addr, hw.i2cSda, hw.i2cScl)) { hw.imuOk = true; break; }
+    if (imu.begin(Wire, addr, hw.i2cSda, hw.i2cScl)) { hw.imuOk = true; imuAddr = addr; break; }
   }
   if (!hw.imuOk) return;
   imu.configAccelerometer(SensorQMI8658::ACC_RANGE_4G, SensorQMI8658::ACC_ODR_62_5Hz, SensorQMI8658::LPF_MODE_0);
@@ -207,11 +222,27 @@ static void imuInit() {
                    80, 80, 80, 2, 1, 1, 1, 1, 1, 1);
   imu.enablePedometer(SensorQMI8658::INTERRUPT_PIN_2);
   imu.enableMotionDetect(SensorQMI8658::INTERRUPT_PIN_2);
+  // enableMotionDetect() also turns on no-motion and significant-motion (CTRL8 bits 2, 3). No-motion
+  // with these tiny thresholds fires on every sample and floods INT2: keep only any-motion + pedometer.
+  {
+    uint8_t c8 = imuReg(0x09);
+    if (c8 != 0xEE) imuWrite(0x09, c8 & ~0x0C);
+    Serial.printf("[imu] CTRL8 %02x -> %02x\n", c8, imuReg(0x09));
+  }
   Serial.printf("[imu] INT2 self-test %d edges -> %s\n", edges, imuIntOk ? "interrupt wake" : "polling fallback");
 
   // Steps today = what the chip counted since boot + what was counted earlier today (kept in RTC RAM).
   stepsChipStart = imu.getPedometerCounter();
   if (stepsMagic != 0x57E95u) { stepsMagic = 0x57E95u; stepsDayKey = 0; stepsBase = 0; }
+}
+
+static void imuDebug() {   // serial 'P'
+  float x = 0, y = 0, z = 0;
+  const bool ok = imu.getAccelerometer(x, y, z);
+  const float mag = sqrtf(x * x + y * y + z * z);
+  Serial.printf("[imu] ok=%d acc %.2f %.2f %.2f |%.2f| face=%.2f steps chip=%lu today=%lu ctrl1=%02x ctrl2=%02x ctrl7=%02x ctrl8=%02x status0=%02x int2=%d motionAge=%lu\n",
+                ok, x, y, z, mag, mag > 0 ? fabsf(z) / mag : 0, (unsigned long)imu.getPedometerCounter(), (unsigned long)hw.steps,
+                imuReg(0x02), imuReg(0x03), imuReg(0x08), imuReg(0x09), imuReg(0x2E), digitalRead(IMU_INT2), (unsigned long)(millis() - lastMotionMs));
 }
 
 static void stepsUpdate() {
@@ -233,34 +264,42 @@ static void stepsUpdate() {
   stepsBase = today; stepsChipStart = chip;
 }
 
-// Raise to wake: the screen turns from sideways (arm hanging, typing...) to facing up within ~1.5 s
-// and stays there for two samples. Samples carry timestamps, so polling at 50 ms or 100 ms both work.
-struct RaiseSample { uint32_t t; float face; };
+// Raise to wake: within the last 1.5 s the watch turned by more than ~35 degrees (arm hanging, resting
+// on a desk, typing...) and now it is still, with the screen facing up/towards you (screen normal at
+// least ~45 degrees above the horizon). Samples carry timestamps, so 50 ms or 500 ms polling both work.
+struct RaiseSample { uint32_t t; float x, y, z; };
 static RaiseSample raiseHist[32];
 static uint8_t raiseN = 0, raiseHead = 0;
-static void raiseReset() { raiseN = 0; raiseHead = 0; }
+static uint32_t raiseCooldownUntil = 0;
+static void raiseReset() { raiseN = 0; raiseHead = 0; raiseCooldownUntil = millis() + 1000; }
 
 static bool raiseDetected() {
   if (!hw.imuOk) return false;
   float x, y, z;
   if (!imu.getAccelerometer(x, y, z)) return false;
   const float mag = sqrtf(x * x + y * y + z * z);
-  if (mag < 0.6f || mag > 1.6f) return false;   // free fall / shaking: not a deliberate glance
+  if (mag < 0.3f) return false;
   const uint32_t now = millis();
-  const float face = fabsf(z) / mag;
-  raiseHist[raiseHead] = {now, face};
+  RaiseSample cur = {now, x / mag, y / mag, z / mag};
+  const bool still = fabsf(mag - 1.0f) < 0.2f;
+  const RaiseSample prev = raiseHist[(raiseHead + 31) % 32];
+  raiseHist[raiseHead] = cur;
   raiseHead = (raiseHead + 1) % 32;
   if (raiseN < 32) raiseN++;
-  if (face < 0.78f || raiseN < 3) return false;
-  const RaiseSample &prev = raiseHist[(raiseHead + 30) % 32];   // the sample before this one
-  if (prev.face < 0.78f || now - prev.t > 600) return false;   // 600: also works at the slow 500 ms sampling
-  float lowest = 1;
+  if (raiseN < 3 || (int32_t)(now - raiseCooldownUntil) < 0) return false;
+  if (!still || fabsf(cur.z) < 0.7f) return false;                     // not facing up / still moving
+  const float prevDot = prev.x * cur.x + prev.y * cur.y + prev.z * cur.z;
+  if (now - prev.t > 600 || prevDot < 0.97f || fabsf(prev.z) < 0.7f) return false;   // must hold the pose briefly
+  float minDot = 1;
   for (uint8_t i = 0; i < raiseN; i++) {
     const RaiseSample &r = raiseHist[i];
     const uint32_t age = now - r.t;
-    if (age >= 100 && age <= 1500 && r.face < lowest) lowest = r.face;
+    if (age < 100 || age > 1500) continue;
+    minDot = min(minDot, r.x * cur.x + r.y * cur.y + r.z * cur.z);
   }
-  return lowest <= 0.5f;
+  if (minDot > 0.82f) return false;                                     // did not turn enough
+  Serial.printf("[raise] z=%.2f turned=%.0f deg\n", cur.z, acosf(max(-1.0f, minDot)) * 57.3f);
+  return true;
 }
 
 // ---------- display ----------
@@ -452,6 +491,8 @@ void setup() {
   lv_indev_t *indev = lv_indev_create();
   lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
   lv_indev_set_read_cb(indev, touchRead);
+  lv_indev_set_gesture_min_distance(indev, 70);   // px; LVGL default 50 let short brushes count as swipes
+  lv_indev_set_gesture_min_velocity(indev, 4);
 
   netBegin();
   uiBegin();
@@ -469,7 +510,9 @@ void loop() {
     tFast = now;
     static bool bootPrev = true;
     bool boot = digitalRead(BTN_BOOT);
+    if (!boot && bootPrev) { delay(8); boot = digitalRead(BTN_BOOT); }   // ignore glitches on GPIO0
     if (!boot && bootPrev) {
+      Serial.println("[nav] crown button");
       if (!screenOn) screenSet(true, "button");
       else { uiCrown(); hwPoke(); }
     }
@@ -511,7 +554,8 @@ void loop() {
   // Debug navigation over serial (used for FPS benchmarks): see uiDebugCmd()
   while (Serial.available()) {
     const int c = Serial.read();
-    if (c == 'B') { battLogDump(); continue; }   // battery log, leaves the screen alone
+    if (c == 'B') { battLogDump(); continue; }
+    if (c == 'P') { imuDebug(); continue; }   // battery log, leaves the screen alone
     screenSet(true, "serial"); uiDebugCmd(c); hwPoke();
     traceStart = millis(); traceUntil = traceStart + 240; traceFrames = 0; traceWorst = 0;   // transitions last 220 ms
   }
