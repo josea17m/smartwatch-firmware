@@ -809,54 +809,161 @@ static void updateCC() {
 }
 
 // ---------- Charging screen ----------
-// Replaces the face while on the charger: a ring around the whole glass filled to the battery level,
-// with a bright segment sweeping along the filled part, and bolt, percentage and time in the middle.
-// Shown dimmed and always on (main.cpp); the content shifts a few pixels each minute against burn-in.
-static lv_obj_t *chRoot, *chRing, *chSweep, *chPct, *chTime, *chState;
-static int chFillDeg = 0;
+// Replaces the face while on the charger. A ring around the whole glass is filled to the battery level
+// (calm green) and the rest stays almost black. A comet of small dots runs round the whole ring non-stop
+// (one linear lap every 3.4 s, no pause): it shines over the charged part and fades to a faint ghost over
+// the uncharged part. A bulb breathes at the end of the charge
+// and the bolt breathes. Shown dimmed and always on (main.cpp); the centre content shifts a few pixels
+// each minute against burn-in.
+static lv_obj_t *chRoot, *chRing, *chPct, *chTime, *chState, *chBolt, *chTip;
+static int chFillDeg = 0;                    // charged part of the ring, 0..360 degrees
 static const lv_color_t CH_GREEN = lv_color_hex(0x30D158);
+static const float CH_R = 218.0f;            // ring centre line: 452 px ring, 16 px wide
+#define CH_TAIL 26                           // dots in the comet (head first)
+#define CH_LAP_MS 3400
+// LVGL redraws each dirty rectangle separately (a fixed cost each) and the whole screen once more than
+// 32 are pending, so the comet is drawn by ONE object and only ONE rectangle is invalidated per frame.
+static lv_obj_t *chFx;
+struct ChDot { int16_t x, y; uint8_t d; lv_opa_t opa; };
+static ChDot chDots[CH_TAIL];
+static lv_area_t chAreaOld;
+static bool chAreaOldOk = false;
 
-static void chSweepCb(void *, int32_t v) {   // v: 0..1000 progress along the filled arc
-  const int span = 26, room = chFillDeg - span;
-  if (room < 4) { lv_obj_add_flag(chSweep, LV_OBJ_FLAG_HIDDEN); return; }
-  lv_obj_remove_flag(chSweep, LV_OBJ_FLAG_HIDDEN);
-  const int a = room * v / 1000;
-  lv_arc_set_angles(chSweep, a, a + span);
+static int chDia(int i) { return 20 - i * 12 / CH_TAIL; }    // 20 px head (wider than the ring) tapering to ~8 px
+
+static lv_obj_t *chDot(lv_obj_t *p, int d, lv_color_t c) {
+  lv_obj_t *o = lv_obj_create(p);
+  lv_obj_remove_style_all(o);
+  lv_obj_set_size(o, d, d);
+  lv_obj_set_style_radius(o, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_color(o, c, 0);
+  lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
+  lv_obj_remove_flag(o, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+  return o;
 }
 
-static lv_obj_t *chArc(lv_obj_t *p, int d, int w) {
-  lv_obj_t *a = lv_arc_create(p);
-  lv_obj_set_size(a, d, d);
-  lv_obj_center(a);
-  lv_arc_set_bg_angles(a, 0, 360);
-  lv_arc_set_rotation(a, 270);
-  lv_obj_remove_style(a, NULL, LV_PART_KNOB);
-  lv_obj_remove_flag(a, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_set_style_arc_width(a, w, LV_PART_MAIN);
-  lv_obj_set_style_arc_width(a, w, LV_PART_INDICATOR);
-  lv_obj_set_style_arc_rounded(a, true, LV_PART_INDICATOR);
-  return a;
+static void chPlace(lv_obj_t *o, float deg, float r) {   // deg clockwise from 12 o'clock
+  const float a = deg * 0.0174533f;
+  lv_obj_align(o, LV_ALIGN_CENTER, (int)lroundf(r * sinf(a)), -(int)lroundf(r * cosf(a)));
+}
+
+// 1.0 on the charged part of the ring, 0.18 on the rest, with a soft 6 degree edge.
+static float chLit(float deg) {
+  if (chFillDeg >= 360) return 1.0f;
+  float k = (chFillDeg - deg) / 6.0f + 0.5f;
+  k = k < 0 ? 0 : (k > 1 ? 1 : k);
+  return 0.18f + 0.82f * k;
+}
+
+static void chDotArea(const ChDot &c, lv_area_t *a) {
+  a->x1 = c.x - c.d / 2; a->y1 = c.y - c.d / 2;
+  a->x2 = a->x1 + c.d - 1; a->y2 = a->y1 + c.d - 1;
+}
+
+static bool chHit(const lv_area_t &a, const lv_area_t &c) { return a.x1 <= c.x2 && a.x2 >= c.x1 && a.y1 <= c.y2 && a.y2 >= c.y1; }
+
+static void chFxDraw(lv_event_t *e) {
+  lv_layer_t *layer = lv_event_get_layer(e);
+  lv_draw_rect_dsc_t d;
+  lv_draw_rect_dsc_init(&d);
+  d.radius = LV_RADIUS_CIRCLE;
+  d.bg_color = lv_color_hex(0xF2FFF6);
+  lv_area_t a;
+  const lv_area_t clip = layer->_clip_area;
+  for (int i = CH_TAIL - 1; i >= 0; i--) {   // tail first, head on top
+    if (chDots[i].opa < 4) continue;
+    chDotArea(chDots[i], &a);
+    if (!chHit(a, clip)) continue;
+    d.bg_opa = chDots[i].opa;
+    lv_draw_rect(layer, &d, &a);
+  }
+}
+
+static void chJoin(lv_area_t *u, const lv_area_t &a, bool &have) {
+  if (!have) { *u = a; have = true; return; }
+  u->x1 = LV_MIN(u->x1, a.x1); u->y1 = LV_MIN(u->y1, a.y1);
+  u->x2 = LV_MAX(u->x2, a.x2); u->y2 = LV_MAX(u->y2, a.y2);
+}
+
+static void chLapCb(void *, int32_t v) {   // v: 0..3599, one lap
+  const float head = v * 0.1f;
+  lv_area_t u, a;
+  bool have = false;
+  for (int i = 0; i < CH_TAIL; i++) {
+    const float deg = fmodf(head - i * 1.7f + 720.0f, 360.0f), r = deg * 0.0174533f, t = 1.0f - (float)i / CH_TAIL;
+    chDots[i].x = 233 + (int)lroundf(CH_R * sinf(r));
+    chDots[i].y = 233 - (int)lroundf(CH_R * cosf(r));
+    chDots[i].d = chDia(i);
+    chDots[i].opa = (lv_opa_t)(255.0f * powf(t, 1.25f) * chLit(deg));
+    chDotArea(chDots[i], &a);
+    chJoin(&u, a, have);
+  }
+  lv_area_t inv = u;   // old and new positions joined into one dirty rectangle
+  if (chAreaOldOk) { bool h2 = true; chJoin(&inv, chAreaOld, h2); }
+  chAreaOld = u;
+  chAreaOldOk = true;
+  inv.x1 -= 1; inv.y1 -= 1; inv.x2 += 1; inv.y2 += 1;
+  lv_obj_invalidate_area(chFx, &inv);
+}
+
+static void chBreatheCb(void *o, int32_t v) { lv_obj_set_style_opa((lv_obj_t *)o, (lv_opa_t)v, 0); }
+
+static void chBreathe(lv_obj_t *o, int lo, int hi, int ms) {
+  lv_anim_t an;
+  lv_anim_init(&an);
+  lv_anim_set_var(&an, o);
+  lv_anim_set_exec_cb(&an, chBreatheCb);
+  lv_anim_set_values(&an, lo, hi);
+  lv_anim_set_duration(&an, ms);
+  lv_anim_set_reverse_duration(&an, ms);
+  lv_anim_set_repeat_count(&an, LV_ANIM_REPEAT_INFINITE);
+  lv_anim_set_path_cb(&an, lv_anim_path_ease_in_out);
+  lv_anim_start(&an);
+}
+
+static void chAnimate(bool on) {   // only while the charging screen is showing
+  lv_anim_delete(chRing, NULL);   // (an animation on the screen object itself is dropped by lv_screen_load)
+  lv_anim_delete(chTip, NULL);
+  lv_anim_delete(chBolt, NULL);
+  chAreaOldOk = false;
+  if (!on) return;
+  lv_anim_t an;
+  lv_anim_init(&an);
+  lv_anim_set_var(&an, chRing);
+  lv_anim_set_exec_cb(&an, chLapCb);
+  lv_anim_set_values(&an, 0, 3599);
+  lv_anim_set_duration(&an, CH_LAP_MS);
+  lv_anim_set_repeat_count(&an, LV_ANIM_REPEAT_INFINITE);
+  lv_anim_set_path_cb(&an, lv_anim_path_linear);
+  lv_anim_start(&an);
+  chBreathe(chTip, 70, 255, 1500);
+  chBreathe(chBolt, 110, 255, 1100);
 }
 
 static void buildCharge() {
   scrCharge = uiScreen();
-  chRing = chArc(scrCharge, 452, 16);
+  chRing = lv_arc_create(scrCharge);
+  lv_obj_set_size(chRing, 452, 452);
+  lv_obj_center(chRing);
+  lv_arc_set_bg_angles(chRing, 0, 360);
+  lv_arc_set_rotation(chRing, 270);
   lv_arc_set_range(chRing, 0, 100);
-  lv_obj_set_style_arc_color(chRing, lv_color_hex(0x0F2A16), LV_PART_MAIN);
-  lv_obj_set_style_arc_color(chRing, CH_GREEN, LV_PART_INDICATOR);
-  chSweep = chArc(scrCharge, 452, 16);
-  lv_obj_set_style_arc_opa(chSweep, LV_OPA_TRANSP, LV_PART_MAIN);
-  lv_obj_set_style_arc_color(chSweep, lv_color_hex(0xB8FFC8), LV_PART_INDICATOR);
-  lv_anim_t an;
-  lv_anim_init(&an);
-  lv_anim_set_var(&an, chSweep);
-  lv_anim_set_exec_cb(&an, chSweepCb);
-  lv_anim_set_values(&an, 0, 1000);
-  lv_anim_set_duration(&an, 1800);
-  lv_anim_set_repeat_delay(&an, 700);
-  lv_anim_set_repeat_count(&an, LV_ANIM_REPEAT_INFINITE);
-  lv_anim_set_path_cb(&an, lv_anim_path_ease_in_out);
-  lv_anim_start(&an);
+  lv_obj_remove_style(chRing, NULL, LV_PART_KNOB);
+  lv_obj_remove_flag(chRing, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_style_arc_width(chRing, 16, LV_PART_MAIN);
+  lv_obj_set_style_arc_width(chRing, 16, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_rounded(chRing, true, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_color(chRing, lv_color_hex(0x08140B), LV_PART_MAIN);   // uncharged: almost black
+  lv_obj_set_style_arc_color(chRing, lv_color_hex(0x1C8F3C), LV_PART_INDICATOR);   // charged: calm green, the comet lights it up
+
+  chTip = chDot(scrCharge, 24, lv_color_hex(0x7DFFA3));
+  lv_obj_set_style_bg_opa(chTip, LV_OPA_COVER, 0);
+  chFx = lv_obj_create(scrCharge);
+  lv_obj_remove_style_all(chFx);
+  lv_obj_set_size(chFx, 466, 466);
+  lv_obj_set_pos(chFx, 0, 0);
+  lv_obj_remove_flag(chFx, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+  lv_obj_add_event_cb(chFx, chFxDraw, LV_EVENT_DRAW_MAIN, NULL);
 
   chRoot = lv_obj_create(scrCharge);   // centre content, moved as one for the pixel shift
   lv_obj_remove_style_all(chRoot);
@@ -866,8 +973,8 @@ static void buildCharge() {
   chTime = uiLabel(chRoot, &inter_light_48, lv_color_white(), "");
   lv_obj_set_style_text_opa(chTime, LV_OPA_70, 0);
   lv_obj_align(chTime, LV_ALIGN_CENTER, 0, -98);
-  lv_obj_t *bolt = uiLabel(chRoot, &lv_font_montserrat_36, CH_GREEN, LV_SYMBOL_CHARGE);
-  lv_obj_align(bolt, LV_ALIGN_CENTER, 0, -34);
+  chBolt = uiLabel(chRoot, &lv_font_montserrat_36, CH_GREEN, LV_SYMBOL_CHARGE);
+  lv_obj_align(chBolt, LV_ALIGN_CENTER, 0, -34);
   chPct = uiLabel(chRoot, &inter_thin_80, lv_color_white(), "");
   lv_obj_align(chPct, LV_ALIGN_CENTER, 8, 34);
   chState = uiLabel(chRoot, &lv_font_montserrat_16, lv_color_hex(0x8E8E93), "");
@@ -879,6 +986,12 @@ static void updateCharge() {
   const int pct = hw.battPercent;
   lv_arc_set_value(chRing, pct);
   chFillDeg = pct * 360 / 100;
+  if (chFillDeg > 2 && chFillDeg < 358) {   // bulb at the end of the charge
+    lv_obj_remove_flag(chTip, LV_OBJ_FLAG_HIDDEN);
+    chPlace(chTip, (float)chFillDeg, CH_R);
+  } else {
+    lv_obj_add_flag(chTip, LV_OBJ_FLAG_HIDDEN);
+  }
   snprintf(b, sizeof b, "%d%%", pct);
   setText(chPct, b);
   setText(chState, hw.charging ? "Charging" : "Charged");
@@ -902,10 +1015,12 @@ void uiChargeView(bool on) {
   lv_obj_t *old = lv_screen_active();
   if (on) {
     updateCharge();
+    chAnimate(true);
     lv_screen_load(scrCharge);
     if (view == V_APP) lv_obj_delete(old);   // apps are rebuilt when opened again
     view = V_CHARGE;
   } else {
+    chAnimate(false);
     view = V_FACE;
     updateFace();
     lv_screen_load(scrFace);

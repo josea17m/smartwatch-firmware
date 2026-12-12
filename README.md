@@ -44,30 +44,50 @@ C = plug/unplug the charger.
 ## Power design (0.3.0)
 
 - Screen off: light sleep, CPU at 80 MHz. Wake sources: touch INT, BOOT button, IMU INT2
-  (GPIO21, level change), and a timer (500 ms idle, 50 ms for 1.5 s after motion).
+  (GPIO21, level change), and a timer (300 ms idle, 35 ms for 1.5 s after motion).
+- Night mode (23:00-07:00 by the watch clock): no raise to wake, no IMU wake-ups, 1 s naps, so turning
+  over in bed neither keeps the CPU in short naps nor lights the panel. Touch, crown and power key still wake it.
 - QMI8658: accelerometer 62.5 Hz, hardware pedometer + any-motion on INT2. CTRL8 is forced to
   `0x92`: SensorLib's `enableMotionDetect()` also enables no-motion and significant-motion,
   which flooded INT2. A data-ready self-test at boot checks the INT2 wiring.
 - Screen on: 240 MHz; after 8 s without touch it dims to 1/3 brightness and drops to 80 MHz.
-- Speaker amplifier (NS4150B, GPIO46) held off. Wi-Fi only during the hourly sync.
+- Speaker amplifier (NS4150B, GPIO46) held off. Wi-Fi only during the hourly sync. Failed syncs back off
+  5 -> 15 -> 60 min (an unreachable router used to cost ~15 s of Wi-Fi at ~100 mA every 5 min and kept the CPU awake).
 - AXP2101 rails are logged at boot but never switched off: Waveshare publishes no rail map and
   its own example has every rail call commented out.
 
 ## Charging screen
 
 On the charger the face is replaced by a dim (brightness 28), always-on screen: a ring around the
-glass filled to the battery level with a sweeping highlight, bolt, percentage and time. A touch or
+glass filled to the battery level (calm green, the uncharged part almost black), bolt, percentage and
+time. A comet of 26 dots runs round the whole ring non-stop (linear, one lap every 3.4 s): it shines
+over the charged part and fades to a faint ghost over the uncharged part; a bulb breathes at the end of
+the charge and the bolt breathes. A touch or
 the crown shows the normal face; after the usual screen timeout it goes back to the charging
 screen instead of turning off. The centre shifts a few pixels each minute against burn-in.
 
+Rendering notes (`buildCharge` in `src/ui.cpp`): the CPU runs at 240 MHz here (80 MHz gave 6 fps, now
+~55 fps). The comet is drawn by ONE custom object and only ONE dirty rectangle is invalidated per frame:
+LVGL redraws each dirty rectangle separately (fixed cost each) and falls back to a full-screen redraw
+once more than 32 are pending (`LV_INV_BUF_SIZE`), which is what happened with one object per dot.
+Animations on the screen object itself are dropped by `lv_screen_load`, so they are owned by the ring.
+
 ## Serial debug commands
 
-`B` battery log (per minute: mV, %, % of time asleep, USB, screen, wakes), `P` IMU state
+`B` battery log (per minute: mV, %, % of time asleep, USB, screen, wakes, Wi-Fi attempts, screen-ons; the
+last 12 h, lost on reset: read it before flashing; the boot line prints the reset reason), `P` IMU state
 (acceleration, step counter, CTRL registers, INT2), `D` raw screenshot, `f g u` face / apps /
 Control Center, `w S s t p c l i m` open apps, `A` switch analog/modular face, `C` charging screen, `y` force a sync.
 The log also prints `[nav]` (every swipe and crown press), `[raise]`, `[screen]` and `[touch]` lines.
 
-## Status and next steps (2026-12-11)
+## Status and next steps (2026-12-12)
+
+- Overnight drain was 100 % -> 45 % in ~12 h (~15 mA, ~4.6 %/h on the ~320 mAh cell), about 10x what light
+  sleep should cost. The log of that night was lost to a reset; suspects: failing Wi-Fi retries, motion
+  wake-ups while worn, AXP2101 rails left on. Night mode, retry backoff and the extended log are in; measure
+  another night (`B` before flashing), then try switching off audio rails one at a time.
+- BLE to the iPhone (time via the current-time service, notifications via ANCS) is the longer-term way to
+  drop Wi-Fi; weather would need an iOS companion app.
 
 - Not yet tested on the wrist: step counting, raise to wake (turn > ~23° in 1.5 s, then still
   with the screen > ~37° above the horizon), and the battery drain on battery (was ~10 %/h with the screen off before 0.3.0).

@@ -22,7 +22,16 @@ static char pass[65] = "";
 static float lat = 0, lon = 0;
 static uint32_t nextSyncAt = 0;
 static const uint32_t SYNC_EVERY_MS = 60UL * 60 * 1000;   // hourly: each sync is ~10 s of Wi-Fi at ~100 mA
-static const uint32_t RETRY_MS = 5UL * 60 * 1000;
+// Failed syncs back off 5 -> 15 -> 60 min: an unreachable router costs ~15 s of Wi-Fi at ~100 mA per
+// attempt and keeps the CPU out of light sleep, which was ~5 mA on average with 5-minute retries.
+static uint8_t syncFails = 0;
+static uint32_t syncAttempts = 0;   // for the battery log
+uint32_t netSyncAttempts() { return syncAttempts; }
+static uint32_t retryDelayMs() {
+  static const uint32_t steps[] = {5, 15, 60};
+  return steps[min<uint8_t>(syncFails, 2)] * 60UL * 1000;
+}
+static void syncFailed() { nextSyncAt = millis() + retryDelayMs(); if (syncFails < 255) syncFails++; }
 
 const char *weatherText(int c) {
   if (c < 0) return "--";
@@ -90,6 +99,7 @@ static bool getJson(const String &url, JsonDocument &doc) {
 }
 
 static void doSync() {
+  syncAttempts++;
   net.syncing = true;
   setStatus("Connecting...");
   WiFi.mode(WIFI_STA);
@@ -100,7 +110,7 @@ static void doSync() {
     setStatus("Wi-Fi failed");
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
-    nextSyncAt = millis() + RETRY_MS;
+    syncFailed();
     net.syncing = false;
     return;
   }
@@ -194,9 +204,10 @@ static void doSync() {
     snprintf(s, sizeof s, "Synced %02d:%02d%s", l.tm_hour, l.tm_min, (net.city[0] && !wxOk) ? " (no weather)" : "");
     setStatus(s);
     nextSyncAt = millis() + SYNC_EVERY_MS;
+    syncFails = 0;
   } else {
     setStatus("Time sync failed");
-    nextSyncAt = millis() + RETRY_MS;
+    syncFailed();
   }
   net.syncing = false;
 }

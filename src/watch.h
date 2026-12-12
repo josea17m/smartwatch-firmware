@@ -62,6 +62,7 @@ void netRequestSync();
 void netStartPortal();
 void netStopPortal();
 bool netNeedsAwake();   // net task busy or a sync is due: don't light-sleep
+uint32_t netSyncAttempts();
 void netForget();
 const char *weatherText(int code);
 bool netBusy();       // true while connecting / syncing (UI shows a spinner, no status text)

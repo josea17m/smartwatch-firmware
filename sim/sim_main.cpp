@@ -84,6 +84,7 @@ static void saveShot(const char *path) {
 
 int main(int argc, char **argv) {
   lv_init();
+  lv_tick_set_cb([]() -> uint32_t { return millis(); });   // animations need a clock
   lv_display_t *d = lv_sdl_window_create(466, 466);
   lv_sdl_window_set_title(d, "Watch simulator");
   lv_sdl_mouse_create();

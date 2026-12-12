@@ -167,6 +167,7 @@ static void pmuRead() {
 }
 
 static bool dimmed = false;
+static uint32_t screenOnCount = 0;   // for the battery log
 #define DIM_AFTER_MS 8000   // like a watch: dim after a few seconds without touch, full brightness on touch
 
 // ---------- motion: step counter + raise to wake ----------
@@ -314,6 +315,7 @@ void hwPoke() { lastInteraction = millis(); }
 static void screenSet(bool on, const char *why) {
   if (on == screenOn) return;
   screenOn = on;
+  if (on) screenOnCount++;
   Serial.printf("[screen] %s (%s)\n", on ? "on" : "off", why);
   lv_display_t *d = lv_display_get_default();
   dimmed = false;
@@ -340,7 +342,15 @@ static void screenSet(bool on, const char *why) {
 // Never while on USB (the USB serial would drop) or while the net task has work.
 static uint32_t napMsTotal = 0, napWakes = 0;
 static void IRAM_ATTR touchIsr();
+// Night mode (23:00-07:00 by the watch clock): no raise to wake, no IMU wake-ups, 1 s naps. Turning over in
+// bed otherwise keeps the CPU in 35 ms naps and can light the panel. Touch, crown and power key still wake it.
+static bool nightQuiet() {
+  struct tm t;
+  if (!clockNow(t)) return false;
+  return t.tm_hour >= 23 || t.tm_hour < 7;
+}
 static uint32_t napPeriodMs() {
+  if (nightQuiet()) return 1000;
   if (!imuIntOk) return 100;
   return millis() - lastMotionMs < 1500 ? 35 : 300;   // 35 ms while moving; 300 ms idle also bounds raise latency if an IMU interrupt is missed
 }
@@ -351,7 +361,8 @@ static void lightNap() {
   gpio_wakeup_enable((gpio_num_t)TOUCH_INT, GPIO_INTR_LOW_LEVEL);
   gpio_wakeup_enable((gpio_num_t)BTN_BOOT, GPIO_INTR_LOW_LEVEL);
   const int imuLevel = digitalRead(IMU_INT2);
-  if (imuIntOk) gpio_wakeup_enable((gpio_num_t)IMU_INT2, imuLevel ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
+  const bool imuWake = imuIntOk && !nightQuiet();
+  if (imuWake) gpio_wakeup_enable((gpio_num_t)IMU_INT2, imuLevel ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
   esp_sleep_enable_gpio_wakeup();
   esp_sleep_enable_timer_wakeup(napPeriodMs() * 1000ULL);
   const int64_t t0 = esp_timer_get_time();
@@ -360,7 +371,7 @@ static void lightNap() {
   napWakes++;
   gpio_wakeup_disable((gpio_num_t)TOUCH_INT);
   gpio_wakeup_disable((gpio_num_t)BTN_BOOT);
-  if (imuIntOk) {
+  if (imuWake) {
     gpio_wakeup_disable((gpio_num_t)IMU_INT2);
     if (digitalRead(IMU_INT2) != imuLevel) lastMotionMs = millis();
   }
@@ -368,28 +379,30 @@ static void lightNap() {
 }
 
 // Battery log: one sample a minute for the last 12 h, dumped with the serial command 'B'.
-struct BattSample { uint16_t minute, mv; uint8_t pct, sleptPct; bool usb, screen; uint16_t wakes; };
+struct BattSample { uint16_t minute, mv; uint8_t pct, sleptPct; bool usb, screen; uint16_t wakes; uint8_t syncs, screenOns; };
 static BattSample *battLog = nullptr;   // PSRAM: internal RAM is reserved for Wi-Fi/TLS
 static uint16_t battLogN = 0, battLogHead = 0;
 static void battLogTick() {
-  static uint32_t lastMs = 0, lastNap = 0, lastWakes = 0;
+  static uint32_t lastMs = 0, lastNap = 0, lastWakes = 0, lastSyncs = 0, lastOns = 0;
   const uint32_t now = millis();
   if (!battLog) battLog = (BattSample *)heap_caps_calloc(720, sizeof(BattSample), MALLOC_CAP_SPIRAM);
   if (!battLog || (lastMs && now - lastMs < 60000)) return;
   const uint32_t span = lastMs ? now - lastMs : 1;
   BattSample s = {(uint16_t)(now / 60000), (uint16_t)hw.battMv, (uint8_t)hw.battPercent,
                   (uint8_t)min<uint32_t>(100, (napMsTotal - lastNap) * 100 / span), hw.usb, screenOn,
-                  (uint16_t)min<uint32_t>(65535, napWakes - lastWakes)};
+                  (uint16_t)min<uint32_t>(65535, napWakes - lastWakes),
+                  (uint8_t)min<uint32_t>(255, netSyncAttempts() - lastSyncs), (uint8_t)min<uint32_t>(255, screenOnCount - lastOns)};
+  lastSyncs = netSyncAttempts(); lastOns = screenOnCount;
   lastMs = now; lastNap = napMsTotal; lastWakes = napWakes;
   battLog[battLogHead] = s;
   battLogHead = (battLogHead + 1) % 720;
   if (battLogN < 720) battLogN++;
 }
 static void battLogDump() {
-  Serial.printf("[batt] %u samples: minute mV %% slept%% usb screen wakes\n", battLogN);
+  Serial.printf("[batt] %u samples: minute mV %% slept%% usb screen wakes wifiTries screenOns\n", battLogN);
   for (uint16_t i = 0; battLog && i < battLogN; i++) {
     const BattSample &s = battLog[(battLogHead + 720 - battLogN + i) % 720];
-    Serial.printf("[batt] %u %u %u %u %u %u %u\n", s.minute, s.mv, s.pct, s.sleptPct, s.usb, s.screen, s.wakes);
+    Serial.printf("[batt] %u %u %u %u %u %u %u %u %u\n", s.minute, s.mv, s.pct, s.sleptPct, s.usb, s.screen, s.wakes, s.syncs, s.screenOns);
   }
 }
 
@@ -465,7 +478,7 @@ void setup() {
   heap_caps_malloc_extmem_enable(512);
   Serial.begin(115200);
   delay(200);
-  Serial.println("[watch] boot " FW_VERSION);
+  Serial.printf("[watch] boot " FW_VERSION " reset reason %d\n", (int)esp_reset_reason());
   pinMode(BTN_BOOT, INPUT_PULLUP);
   pinMode(PA_CTRL, OUTPUT);
   digitalWrite(PA_CTRL, LOW);   // speaker amplifier off (it is unused and draws quiescent current)
@@ -536,7 +549,7 @@ void loop() {
     const int lv = digitalRead(IMU_INT2);
     if (lv != imuLevel) { if (imuLevel >= 0) lastMotionMs = now; imuLevel = lv; }
   }
-  if (!screenOn) {
+  if (!screenOn && !nightQuiet()) {
     static uint32_t tRaise = 0;
     const bool moving = !imuIntOk || now - lastMotionMs < 1500;
     if (now - tRaise >= 30 && (moving || now - tRaise >= 280)) {   // fast while moving, slow fallback otherwise
@@ -594,7 +607,7 @@ void loop() {
     chargeLit = uiChargeActive();
     dimmed = false;
     dispWaitIdle();
-    setCpuFrequencyMhz(chargeLit ? 80 : 240);   // the charging screen only animates a small arc segment
+    setCpuFrequencyMhz(240);   // the comets redraw ~45 times a second: 80 MHz gave 6 fps, 240 MHz ~45
     dispBrightness(chargeLit ? CHARGE_BRIGHTNESS : cfg.brightness);
   }
 
