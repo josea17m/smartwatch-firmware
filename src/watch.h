@@ -75,3 +75,5 @@ void uiDebugCmd(char c);
 bool uiTransitionStep();
 bool uiCombStep();   // true while a screen transition is being drawn
 lv_color_t accentColor();
+void uiChargeView(bool on);   // charging screen in place of the face
+bool uiChargeActive();

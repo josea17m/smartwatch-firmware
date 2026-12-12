@@ -10,9 +10,9 @@ static const uint32_t ACCENTS[] = {0xFF9F0A, 0xFF453A, 0x30D158, 0x0A84FF, 0xBF5
 static const int N_ACCENTS = sizeof(ACCENTS) / sizeof(ACCENTS[0]);
 lv_color_t accentColor() { return lv_color_hex(ACCENTS[cfg.accent % N_ACCENTS]); }
 
-enum View { V_FACE, V_GRID, V_CC, V_APP };
+enum View { V_FACE, V_GRID, V_CC, V_APP, V_CHARGE };
 static View view = V_FACE;
-static lv_obj_t *scrFace, *scrGrid, *scrCC;
+static lv_obj_t *scrFace, *scrGrid, *scrCC, *scrCharge;
 
 // ---------- helpers shared with apps ----------
 lv_obj_t *uiLabel(lv_obj_t *p, const lv_font_t *f, lv_color_t c, const char *txt) {
@@ -165,6 +165,8 @@ static void gestureCb(lv_event_t *) {
       break;
     case V_APP:
       if (d == LV_DIR_RIGHT) uiBackToGrid();
+      break;
+    case V_CHARGE:   // touches here only bring back the normal face (main.cpp)
       break;
   }
 }
@@ -806,6 +808,110 @@ static void updateCC() {
   if (netBusy() != ccShownBusy || (net.ssid[0] != 0) != ccShownWifi) ccPaint();
 }
 
+// ---------- Charging screen ----------
+// Replaces the face while on the charger: a ring around the whole glass filled to the battery level,
+// with a bright segment sweeping along the filled part, and bolt, percentage and time in the middle.
+// Shown dimmed and always on (main.cpp); the content shifts a few pixels each minute against burn-in.
+static lv_obj_t *chRoot, *chRing, *chSweep, *chPct, *chTime, *chState;
+static int chFillDeg = 0;
+static const lv_color_t CH_GREEN = lv_color_hex(0x30D158);
+
+static void chSweepCb(void *, int32_t v) {   // v: 0..1000 progress along the filled arc
+  const int span = 26, room = chFillDeg - span;
+  if (room < 4) { lv_obj_add_flag(chSweep, LV_OBJ_FLAG_HIDDEN); return; }
+  lv_obj_remove_flag(chSweep, LV_OBJ_FLAG_HIDDEN);
+  const int a = room * v / 1000;
+  lv_arc_set_angles(chSweep, a, a + span);
+}
+
+static lv_obj_t *chArc(lv_obj_t *p, int d, int w) {
+  lv_obj_t *a = lv_arc_create(p);
+  lv_obj_set_size(a, d, d);
+  lv_obj_center(a);
+  lv_arc_set_bg_angles(a, 0, 360);
+  lv_arc_set_rotation(a, 270);
+  lv_obj_remove_style(a, NULL, LV_PART_KNOB);
+  lv_obj_remove_flag(a, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_style_arc_width(a, w, LV_PART_MAIN);
+  lv_obj_set_style_arc_width(a, w, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_rounded(a, true, LV_PART_INDICATOR);
+  return a;
+}
+
+static void buildCharge() {
+  scrCharge = uiScreen();
+  chRing = chArc(scrCharge, 452, 16);
+  lv_arc_set_range(chRing, 0, 100);
+  lv_obj_set_style_arc_color(chRing, lv_color_hex(0x0F2A16), LV_PART_MAIN);
+  lv_obj_set_style_arc_color(chRing, CH_GREEN, LV_PART_INDICATOR);
+  chSweep = chArc(scrCharge, 452, 16);
+  lv_obj_set_style_arc_opa(chSweep, LV_OPA_TRANSP, LV_PART_MAIN);
+  lv_obj_set_style_arc_color(chSweep, lv_color_hex(0xB8FFC8), LV_PART_INDICATOR);
+  lv_anim_t an;
+  lv_anim_init(&an);
+  lv_anim_set_var(&an, chSweep);
+  lv_anim_set_exec_cb(&an, chSweepCb);
+  lv_anim_set_values(&an, 0, 1000);
+  lv_anim_set_duration(&an, 1800);
+  lv_anim_set_repeat_delay(&an, 700);
+  lv_anim_set_repeat_count(&an, LV_ANIM_REPEAT_INFINITE);
+  lv_anim_set_path_cb(&an, lv_anim_path_ease_in_out);
+  lv_anim_start(&an);
+
+  chRoot = lv_obj_create(scrCharge);   // centre content, moved as one for the pixel shift
+  lv_obj_remove_style_all(chRoot);
+  lv_obj_set_size(chRoot, 320, 320);
+  lv_obj_center(chRoot);
+  lv_obj_remove_flag(chRoot, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+  chTime = uiLabel(chRoot, &inter_light_48, lv_color_white(), "");
+  lv_obj_set_style_text_opa(chTime, LV_OPA_70, 0);
+  lv_obj_align(chTime, LV_ALIGN_CENTER, 0, -98);
+  lv_obj_t *bolt = uiLabel(chRoot, &lv_font_montserrat_36, CH_GREEN, LV_SYMBOL_CHARGE);
+  lv_obj_align(bolt, LV_ALIGN_CENTER, 0, -34);
+  chPct = uiLabel(chRoot, &inter_thin_80, lv_color_white(), "");
+  lv_obj_align(chPct, LV_ALIGN_CENTER, 8, 34);
+  chState = uiLabel(chRoot, &lv_font_montserrat_16, lv_color_hex(0x8E8E93), "");
+  lv_obj_align(chState, LV_ALIGN_CENTER, 0, 100);
+}
+
+static void updateCharge() {
+  char b[16];
+  const int pct = hw.battPercent;
+  lv_arc_set_value(chRing, pct);
+  chFillDeg = pct * 360 / 100;
+  snprintf(b, sizeof b, "%d%%", pct);
+  setText(chPct, b);
+  setText(chState, hw.charging ? "Charging" : "Charged");
+  struct tm t;
+  if (clockNow(t)) {
+    int h = t.tm_hour;
+    if (!cfg.h24) { h = h % 12; if (h == 0) h = 12; }
+    snprintf(b, sizeof b, "%d:%02d", h, t.tm_min);
+    setText(chTime, b);
+    static const int8_t SHIFT[][2] = {{0, 0}, {3, 2}, {-2, 3}, {-3, -2}, {2, -3}};
+    const int k = t.tm_min % 5;
+    lv_obj_align(chRoot, LV_ALIGN_CENTER, SHIFT[k][0], SHIFT[k][1]);
+  }
+}
+
+bool uiChargeActive() { return view == V_CHARGE; }
+
+void uiChargeView(bool on) {
+  if (tr.active) transFinish();
+  if (on == (view == V_CHARGE)) return;
+  lv_obj_t *old = lv_screen_active();
+  if (on) {
+    updateCharge();
+    lv_screen_load(scrCharge);
+    if (view == V_APP) lv_obj_delete(old);   // apps are rebuilt when opened again
+    view = V_CHARGE;
+  } else {
+    view = V_FACE;
+    updateFace();
+    lv_screen_load(scrFace);
+  }
+}
+
 // ---------- entry points ----------
 void uiBegin() {
   transInit();
@@ -815,6 +921,7 @@ void uiBegin() {
   applyFaceStyle();
   buildGrid();
   buildCC();
+  buildCharge();
   lv_screen_load(scrFace);
   updateFace();
 }
@@ -828,6 +935,7 @@ void uiDebugCmd(char c) {
     case 'm': uiOpenApp(appMotion()); break;
     case 'S': uiOpenApp(appSteps()); break;
     case 'A': faceLongPress(nullptr); break;   // switch analog / modular face
+    case 'C': uiChargeView(view != V_CHARGE); break;   // charging screen preview
     case 'c': uiOpenApp(appCalculator()); break;
     case 's': uiOpenApp(appSettings()); break;
     case 'y': netRequestSync(); break;   // force a Wi-Fi sync
@@ -857,6 +965,7 @@ void uiDebugCmd(char c) {
 void uiTick() {
   if (view == V_FACE) updateFace();
   else if (view == V_CC) updateCC();
+  else if (view == V_CHARGE) updateCharge();
   appsTick();
 }
 

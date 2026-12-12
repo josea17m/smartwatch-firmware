@@ -198,7 +198,7 @@ void dispPower(bool on) {
   const uint32_t since = millis() - lastSlp;
   if (lastSlp && since < 120) delay(120 - since);
   dispWaitIdle();
-  if (on) { cmd(0x11); delay(10); cmd(0x29); }
+  if (on) { cmd(0x11); delay(6); cmd(0x29); }   // DCS minimum after sleep out is 5 ms
   else { cmd(0x28); cmd(0x10); }
   lastSlp = millis();
 }

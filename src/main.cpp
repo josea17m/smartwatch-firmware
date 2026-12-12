@@ -34,6 +34,8 @@ static bool screenOn = true;
 static bool keepAwake = false;
 static uint32_t lastInteraction = 0;
 static bool swallowTouch = false;
+static volatile bool chargeExitReq = false;   // a touch on the charging screen: back to the face
+#define CHARGE_BRIGHTNESS 28                  // dim, always-on charging screen
 static bool clockValid = false;
 static uint32_t statTouchInts = 0, statTouchStale = 0;
 static uint32_t statFrames = 0, statFrameUs = 0, statTouchUs = 0, statRefrStart = 0, statLvUs = 0, statLoopUs = 0, statLoops = 0, statGapUs = 0, statDelayUs = 0, lastLoopEnd = 0;
@@ -219,7 +221,7 @@ static void imuInit() {
   imu.configPedometer(50, 200, 100, 200, 20, 10, 0, 4);
   // Any motion on any axis: 80 mg slope for 2 samples. No-motion is not used (thresholds unused).
   imu.configMotion(SensorQMI8658::ANY_MOTION_EN_X | SensorQMI8658::ANY_MOTION_EN_Y | SensorQMI8658::ANY_MOTION_EN_Z,
-                   80, 80, 80, 2, 1, 1, 1, 1, 1, 1);
+                   50, 50, 50, 1, 1, 1, 1, 1, 1, 1);   // 50 mg, 1 sample: flags a raise as soon as it starts
   imu.enablePedometer(SensorQMI8658::INTERRUPT_PIN_2);
   imu.enableMotionDetect(SensorQMI8658::INTERRUPT_PIN_2);
   // enableMotionDetect() also turns on no-motion and significant-motion (CTRL8 bits 2, 3). No-motion
@@ -281,24 +283,23 @@ static bool raiseDetected() {
   if (mag < 0.3f) return false;
   const uint32_t now = millis();
   RaiseSample cur = {now, x / mag, y / mag, z / mag};
-  const bool still = fabsf(mag - 1.0f) < 0.2f;
-  const RaiseSample prev = raiseHist[(raiseHead + 31) % 32];
   raiseHist[raiseHead] = cur;
   raiseHead = (raiseHead + 1) % 32;
   if (raiseN < 32) raiseN++;
-  if (raiseN < 3 || (int32_t)(now - raiseCooldownUntil) < 0) return false;
-  if (!still || fabsf(cur.z) < 0.7f) return false;                     // not facing up / still moving
-  const float prevDot = prev.x * cur.x + prev.y * cur.y + prev.z * cur.z;
-  if (now - prev.t > 600 || prevDot < 0.97f || fabsf(prev.z) < 0.7f) return false;   // must hold the pose briefly
+  if (raiseN < 2 || (int32_t)(now - raiseCooldownUntil) < 0) return false;
+  // One sample is enough: nearly still (the arm has stopped) with the screen at least ~37 degrees
+  // above the horizon. The old version waited for a second steady sample (~50 ms more).
+  if (fabsf(mag - 1.0f) > 0.15f || fabsf(cur.z) < 0.6f) return false;
   float minDot = 1;
   for (uint8_t i = 0; i < raiseN; i++) {
     const RaiseSample &r = raiseHist[i];
     const uint32_t age = now - r.t;
-    if (age < 100 || age > 1500) continue;
+    if (age < 60 || age > 1500) continue;
     minDot = min(minDot, r.x * cur.x + r.y * cur.y + r.z * cur.z);
   }
-  if (minDot > 0.82f) return false;                                     // did not turn enough
-  Serial.printf("[raise] z=%.2f turned=%.0f deg\n", cur.z, acosf(max(-1.0f, minDot)) * 57.3f);
+  if (minDot > 0.92f) return false;                                     // turned less than ~23 degrees
+  Serial.printf("[raise] z=%.2f turned=%.0f deg, motion seen %lu ms ago\n", cur.z, acosf(max(-1.0f, minDot)) * 57.3f,
+                (unsigned long)(now - lastMotionMs));
   return true;
 }
 
@@ -318,8 +319,9 @@ static void screenSet(bool on, const char *why) {
   dimmed = false;
   if (on) {
     setCpuFrequencyMhz(240);
-    dispPower(true); dispBrightness(cfg.brightness);
+    dispPower(true); dispBrightness(uiChargeActive() ? CHARGE_BRIGHTNESS : cfg.brightness);   // light first: the panel still holds the last frame
     lv_display_enable_invalidation(d, true);
+    uiTick();                                  // fresh time/battery now, not at the next 1 s tick
     lv_obj_invalidate(lv_screen_active());   // redraw whatever changed while it was dark
   } else {
     dispBrightness(0); dispPower(false);
@@ -340,7 +342,7 @@ static uint32_t napMsTotal = 0, napWakes = 0;
 static void IRAM_ATTR touchIsr();
 static uint32_t napPeriodMs() {
   if (!imuIntOk) return 100;
-  return millis() - lastMotionMs < 1500 ? 50 : 500;   // 500 ms: the power key (polled over I2C) stays responsive
+  return millis() - lastMotionMs < 1500 ? 35 : 300;   // 35 ms while moving; 300 ms idle also bounds raise latency if an IMU interrupt is missed
 }
 static void lightNap() {
   dispWaitIdle();
@@ -441,6 +443,7 @@ static void touchRead(lv_indev_t *, lv_indev_data_t *data) {
     lastX = lastY = -1; stale = false; freshMs = now;
   }
   if (down && !screenOn) { screenSet(true, "touch"); swallowTouch = true; }
+  if (down && !swallowTouch && uiChargeActive()) { chargeExitReq = true; swallowTouch = true; }
   static bool wasDown = false;
   if (down != wasDown) { Serial.printf("[touch] %s %d,%d\n", down ? "down" : "up", down ? x[0] : 0, down ? y[0] : 0); wasDown = down; }
   if (!down) swallowTouch = false;
@@ -514,6 +517,7 @@ void loop() {
     if (!boot && bootPrev) {
       Serial.println("[nav] crown button");
       if (!screenOn) screenSet(true, "button");
+      else if (uiChargeActive()) chargeExitReq = true;
       else { uiCrown(); hwPoke(); }
     }
     bootPrev = boot;
@@ -535,7 +539,7 @@ void loop() {
   if (!screenOn) {
     static uint32_t tRaise = 0;
     const bool moving = !imuIntOk || now - lastMotionMs < 1500;
-    if (now - tRaise >= 45 && (moving || now - tRaise >= 450)) {   // fast while moving, slow fallback otherwise
+    if (now - tRaise >= 30 && (moving || now - tRaise >= 280)) {   // fast while moving, slow fallback otherwise
       tRaise = now;
       if (raiseDetected()) screenSet(true, "raise");
     }
@@ -566,9 +570,40 @@ void loop() {
   }
 
   // fresh millis(): lastInteraction may be newer than `now` (button/serial this iteration)
+  // Charger: the dim charging screen replaces the face. Plugging in shows it; a touch or the crown brings
+  // back the normal face; after the usual screen timeout it returns instead of the screen turning off.
+  const bool onCharger = hw.usb && hw.battPresent;
+  static bool wasOnCharger = false;
+  if (onCharger && !wasOnCharger) {
+    Serial.println("[charge] plugged in");
+    uiChargeView(true);
+    if (!screenOn) screenSet(true, "charger");
+  } else if (!onCharger && wasOnCharger) {
+    Serial.println("[charge] unplugged");
+    if (uiChargeActive()) uiChargeView(false);
+    hwPoke();
+  }
+  wasOnCharger = onCharger;
+  if (chargeExitReq) {
+    chargeExitReq = false;
+    if (uiChargeActive()) uiChargeView(false);
+    hwPoke();
+  }
+  static bool chargeLit = false;   // panel at the charging-screen brightness
+  if (screenOn && uiChargeActive() != chargeLit) {
+    chargeLit = uiChargeActive();
+    dimmed = false;
+    dispWaitIdle();
+    setCpuFrequencyMhz(chargeLit ? 80 : 240);   // the charging screen only animates a small arc segment
+    dispBrightness(chargeLit ? CHARGE_BRIGHTNESS : cfg.brightness);
+  }
+
   const int32_t idleMs = (int32_t)(millis() - lastInteraction);
-  if (screenOn && !keepAwake && idleMs > (int32_t)(cfg.screenTimeoutS * 1000UL)) screenSet(false, "timeout");
-  if (screenOn && !keepAwake && !dimmed && idleMs > DIM_AFTER_MS && cfg.screenTimeoutS * 1000UL > DIM_AFTER_MS + 2000) {
+  if (screenOn && !keepAwake && idleMs > (int32_t)(cfg.screenTimeoutS * 1000UL)) {
+    if (!onCharger) screenSet(false, "timeout");
+    else if (!uiChargeActive()) uiChargeView(true);
+  }
+  if (screenOn && !keepAwake && !uiChargeActive() && !dimmed && idleMs > DIM_AFTER_MS && cfg.screenTimeoutS * 1000UL > DIM_AFTER_MS + 2000) {
     dimmed = true;   // nobody is touching it: dimmer panel, slower CPU (the face only changes once a second)
     dispBrightness(max<int>(12, cfg.brightness / 3));
     dispWaitIdle();

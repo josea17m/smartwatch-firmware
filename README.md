@@ -25,7 +25,8 @@ cmake -S sim -B sim/build -DCMAKE_PREFIX_PATH=/opt/homebrew && cmake --build sim
 sim/build/watch_sim
 ```
 
-Mouse = finger. Keys: Space = crown, R = face, W = fake weather update, D = day/night, H = 12/24 h.
+Mouse = finger. Keys: Space = crown, R = face, W = fake weather update, D = day/night, H = 12/24 h,
+C = plug/unplug the charger.
 `sim/build/watch_sim --shot out.bmp CMDS` runs serial debug commands and saves a screenshot
 (`+` scrolls down 300 px, `n` = night). The simulator switches screens instantly (no DMA slide).
 
@@ -52,17 +53,24 @@ Mouse = finger. Keys: Space = crown, R = face, W = fake weather update, D = day/
 - AXP2101 rails are logged at boot but never switched off: Waveshare publishes no rail map and
   its own example has every rail call commented out.
 
+## Charging screen
+
+On the charger the face is replaced by a dim (brightness 28), always-on screen: a ring around the
+glass filled to the battery level with a sweeping highlight, bolt, percentage and time. A touch or
+the crown shows the normal face; after the usual screen timeout it goes back to the charging
+screen instead of turning off. The centre shifts a few pixels each minute against burn-in.
+
 ## Serial debug commands
 
 `B` battery log (per minute: mV, %, % of time asleep, USB, screen, wakes), `P` IMU state
 (acceleration, step counter, CTRL registers, INT2), `D` raw screenshot, `f g u` face / apps /
-Control Center, `w S s t p c l i m` open apps, `A` switch analog/modular face, `y` force a sync.
+Control Center, `w S s t p c l i m` open apps, `A` switch analog/modular face, `C` charging screen, `y` force a sync.
 The log also prints `[nav]` (every swipe and crown press), `[raise]`, `[screen]` and `[touch]` lines.
 
 ## Status and next steps (2026-12-11)
 
-- Not yet tested on the wrist: step counting, raise to wake (turn > ~35° in 1.5 s, then still
-  and facing up), and the battery drain on battery (was ~10 %/h with the screen off before 0.3.0).
+- Not yet tested on the wrist: step counting, raise to wake (turn > ~23° in 1.5 s, then still
+  with the screen > ~37° above the horizon), and the battery drain on battery (was ~10 %/h with the screen off before 0.3.0).
 - Occasional phantom swipe right reported; swipes now need 70 px and the crown is debounced.
   Check the `[nav]` lines in the serial log the next time it happens.
 - Analog face still shows the step count at the bottom.

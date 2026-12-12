@@ -1,6 +1,6 @@
 // Watch UI simulator: the real ui.cpp/apps.cpp in a 466x466 SDL window with sample data.
 // Mouse = finger (drag to swipe). Keys: Space = crown button, R = raise (go to face),
-// W = run a fake weather update, D = toggle day/night, H = toggle 12/24 h, Esc = quit.
+// W = run a fake weather update, D = toggle day/night, H = toggle 12/24 h, C = plug/unplug charger, Esc = quit.
 #include <SDL2/SDL.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -115,6 +115,7 @@ int main(int argc, char **argv) {
       if (*c == '+') { lv_obj_t *sc = lv_screen_active(); lv_obj_scroll_by(sc, 0, -300, LV_ANIM_OFF); }
       else if (*c == 'n') { nightMode = true; fillWeather(); }
       else if (*c == 'a') { cfg.face = 0; }
+      else if (*c == 'C') { hw.charging = hw.usb = true; uiChargeView(true); }
       else uiDebugCmd(*c);
       for (int i = 0; i < 60; i++) { uiTick(); uiCombStep(); lv_timer_handler(); delay(5); }
     }
@@ -123,7 +124,7 @@ int main(int argc, char **argv) {
     saveShot(argv[2]);
     return 0;
   }
-  printf("Watch simulator. Mouse = finger. Space = crown, R = face, W = weather update, D = day/night, H = 12/24 h\n");
+  printf("Watch simulator. Mouse = finger. Space = crown, R = face, W = weather update, D = day/night, H = 12/24 h, C = charger\n");
   uint32_t tSec = 0;
   bool prev[SDL_NUM_SCANCODES] = {};
   for (;;) {
@@ -134,6 +135,11 @@ int main(int argc, char **argv) {
     if (pressed(SDL_SCANCODE_W)) netRequestSync();
     if (pressed(SDL_SCANCODE_D)) { nightMode = !nightMode; fillWeather(); }
     if (pressed(SDL_SCANCODE_H)) cfg.h24 = !cfg.h24;
+    if (pressed(SDL_SCANCODE_C)) { hw.charging = hw.usb = !hw.usb; uiChargeView(hw.usb); }   // plug / unplug
+    { static bool down = false;   // a tap on the charging screen brings back the face, like on the watch
+      const bool d = SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON(SDL_BUTTON_LEFT);
+      if (d && !down && uiChargeActive()) uiChargeView(false);
+      down = d; }
     if (pressed(SDL_SCANCODE_ESCAPE)) break;
     if (net.syncing && millis() > fakeSyncUntil) { net.syncing = false; fillWeather(); }
     if (millis() - tSec >= 1000) { tSec = millis(); uiTick(); }
