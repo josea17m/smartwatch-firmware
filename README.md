@@ -82,6 +82,15 @@ The log also prints `[nav]` (every swipe and crown press), `[raise]`, `[screen]`
 
 ## Status and next steps (2026-12-12)
 
+- **Battery log 2026-12-12, 16:10-23:17** (`logs/2026-12-12-battery.txt`, read without a reset): off the
+  charger, screen off and not used, the drain is **~3.4 %/h, about 11 mA** (97 -> 89 % in 150 min, 94 -> 85 %
+  in 150 min). In those stretches the CPU slept **92-96 %** of the time, ~196 wakes/min (the 300 ms idle nap),
+  about 1 Wi-Fi try per hour, screen off. So the firmware loop is not the cost: ~10 mA comes from hardware
+  that stays on while the ESP32 sleeps. Suspects: touch controller still scanning, AXP2101 rails feeding the
+  audio codec/mics/SD, AMOLED supply (only sleep-in is sent). The AXP2101 cannot measure battery current, so
+  each test is a drain-rate run or a meter in series with the battery.
+- Same log: the IMU never reported motion in 7 h (`motionAge` = uptime, pedometer 0) although the watch
+  was picked up and its screen turned on 11 times. Any-motion on INT2 may not be firing.
 - Overnight drain was 100 % -> 45 % in ~12 h (~15 mA, ~4.6 %/h on the ~320 mAh cell), about 10x what light
   sleep should cost. The log of that night was lost to a reset; suspects: failing Wi-Fi retries, motion
   wake-ups while worn, AXP2101 rails left on. Night mode, retry backoff and the extended log are in; measure
