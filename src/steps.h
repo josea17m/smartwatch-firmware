@@ -4,15 +4,19 @@
 // motion, since the CPU then naps 35 ms), so every filter works on real time, not on sample counts.
 //
 // |a| is smoothed (tau 40 ms) and compared with a slow baseline (tau 0.6 s, ~1 g). One step = the signal rises
-// more than STEP_HI above the baseline and then falls more than STEP_LO below it. Steps must be 0.28-2 s apart;
+// more than STEP_HI above the baseline and then falls more than STEP_LO below it. Peaks must be 0.33-2 s apart;
 // the first STEP_ENTRY steps of a walk are held back and only counted once the walk is confirmed, so waving the
 // arm or a few taps do not add steps (same idea as the QMI8658's own ped_time_cnt_entry).
+//
+// Tuned on a recorded 40-step walk (2026-12-13, accel LPF mode 3): one peak per footfall at ~1.6 steps/s, plus
+// small second peaks ~0.3 s after some footfalls, which STEP_HI/LO = 0.10/0.06 g and the 330 ms gap reject.
+// Counted 41 for the walk. One walk only: check against more walks (serial W records them).
 #include <math.h>
 #include <stdint.h>
 
 struct StepCounter {
-  static constexpr float STEP_HI = 0.05f, STEP_LO = 0.035f;   // g
-  static constexpr uint32_t MIN_GAP_MS = 280, MAX_GAP_MS = 2000, RESYNC_MS = 500;
+  static constexpr float STEP_HI = 0.10f, STEP_LO = 0.06f;   // g
+  static constexpr uint32_t MIN_GAP_MS = 330, MAX_GAP_MS = 2000, RESYNC_MS = 500;
   static constexpr uint8_t STEP_ENTRY = 6;
 
   uint32_t total = 0;      // confirmed steps since boot
@@ -43,16 +47,18 @@ struct StepCounter {
     step(t);
   }
 
+  bool active(uint32_t t) const { return lastStepMs && t - lastStepMs < MAX_GAP_MS; }
+
   void step(uint32_t t) {
     const uint32_t gap = t - lastStepMs;
     if (lastStepMs && gap < MIN_GAP_MS) return;   // too soon: the same step bouncing
     if (!lastStepMs || gap > MAX_GAP_MS) {         // first step of a new walk
       walking = false;
       pending = 1;
-    } else if (!walking) {
-      if (++pending >= STEP_ENTRY) { walking = true; total += pending; pending = 0; }
-    } else {
+    } else if (walking) {
       total++;
+    } else if (++pending >= STEP_ENTRY) {
+      walking = true; total += pending; pending = 0;
     }
     lastStepMs = t;
   }

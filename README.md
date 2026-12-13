@@ -98,8 +98,11 @@ The log also prints `[nav]` (every swipe and crown press), `[raise]`, `[screen]`
 - Motion fixed: SensorLib's `configMotion()` encodes thresholds wrong (50 mg became 0.5 g), so any-motion never
   fired; written directly now (U3.5, 62.5 mg) and it fires on the wrist (197 events in a short walk). The chip's
   hardware pedometer still counts 0 (QMI8658C, revision 0x7C), so steps are counted in software (`src/steps.h`).
-  First walk: ~12 of ~30 steps, shown late (6-step entry). Tune it with a recorded walk: serial `W` dumps the
-  last 4096 |a| samples; `N` turns night mode off until reset, for tests at night; `M<n>` sets the motion threshold.
+  Tuned on recorded walks (`logs/2026-12-13-walk40-*.csv`, ms,mg): the accel LPF was at mode 0 (~1.5 Hz), which
+  erased the footfalls, and the any-motion window closed mid-walk; now LPF mode 3 (~7.5 Hz), sampling continues
+  while a walk is active, and the counter gives 41 for the 40-step walk. Tuned on one walk only. Serial `W`
+  dumps the last 4096 |a| samples; `N` turns night mode off until reset (tests at night); `M<n>` sets the motion
+  threshold. The first 6 steps of a walk appear only once the walk is confirmed.
 - Same log: the IMU never reported motion in 7 h (`motionAge` = uptime, pedometer 0) although the watch
   was picked up and its screen turned on 11 times. Any-motion on INT2 may not be firing.
 - Overnight drain was 100 % -> 45 % in ~12 h (~15 mA, ~4.6 %/h on the ~320 mAh cell), about 10x what light

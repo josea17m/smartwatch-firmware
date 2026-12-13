@@ -319,13 +319,17 @@ static bool imuConfigMotion(uint8_t thrRaw) {
 // Motion engine events (STATUS1 0x2F, cleared by reading it): 0x20 any-motion, 0x10 pedometer (as SensorLib maps them).
 static uint32_t imuEvents = 0, imuAnyMotion = 0, imuPedoEvents = 0;
 static uint8_t imuLastStatus1 = 0;
-static void imuReadEvents() {
+// Returns STATUS1 (0 if nothing). The engine raises a new event only after the last one was read, so this is
+// called on every INT2 wake and on every step sample while moving: without it, a walk produced one or two events
+// and the CPU went back to long naps after ~2 s (walk recording 2026-12-13: 4.5 s of samples in a 49 s walk).
+static uint8_t imuReadEvents() {
   const uint8_t s1 = imuReg(0x2F);
-  if (s1 == 0xEE || !s1) return;
+  if (s1 == 0xEE || !s1) return 0;
   imuLastStatus1 = s1;
   imuEvents++;
   if (s1 & 0x20) imuAnyMotion++;
   if (s1 & 0x10) imuPedoEvents++;
+  return s1;
 }
 
 static void imuInit() {
@@ -334,7 +338,9 @@ static void imuInit() {
   }
   if (!hw.imuOk) return;
   Serial.printf("[imu] chip id %02x revision %02x\n", imuReg(0x00), imuReg(0x01));
-  imu.configAccelerometer(SensorQMI8658::ACC_RANGE_4G, SensorQMI8658::ACC_ODR_62_5Hz, SensorQMI8658::LPF_MODE_0);
+  // LPF mode 3 (13.37 % of ODR, ~7.5 Hz): mode 0 (2.66 %, ~1.5 Hz) smoothed away the footfalls, leaving only the
+  // arm swing, and starved the any-motion engine of slope.
+  imu.configAccelerometer(SensorQMI8658::ACC_RANGE_4G, SensorQMI8658::ACC_ODR_62_5Hz, SensorQMI8658::LPF_MODE_3);
   imu.enableAccelerometer();
 
   // Self-test: route data-ready (62.5 Hz) to INT2 and count edges on GPIO21 for 100 ms.
@@ -510,7 +516,7 @@ static void touchSleepSet(bool sleep) {
 static uint32_t napPeriodMs() {
   if (nightQuiet()) return 1000;
   if (!imuIntOk) return 100;
-  if (millis() - lastMotionMs < 1500) return 35;
+  if (millis() - lastMotionMs < 1500 || stepCtr.active(millis())) return 35;
   return imuAnyMotion ? 1000 : 300;
 }
 static void lightNap() {
@@ -534,7 +540,7 @@ static void lightNap() {
   gpio_wakeup_disable((gpio_num_t)BTN_BOOT);
   if (imuWake) {
     gpio_wakeup_disable((gpio_num_t)IMU_INT2);
-    if (digitalRead(IMU_INT2) != imuLevel) lastMotionMs = millis();
+    if (digitalRead(IMU_INT2) != imuLevel) { lastMotionMs = millis(); imuReadEvents(); }
   }
   if (touchWake) {
     gpio_wakeup_disable((gpio_num_t)TOUCH_INT);
@@ -717,7 +723,7 @@ void loop() {
     if (lv != imuLevel) { if (imuLevel >= 0) { lastMotionMs = now; imuReadEvents(); } imuLevel = lv; }
   }
   // Steps: sample |a| while the IMU reports motion (the CPU naps 35 ms then, so ~25 Hz), not at night.
-  if (hw.imuOk && !nightQuiet() && now - lastMotionMs < 1500) {
+  if (hw.imuOk && !nightQuiet() && (now - lastMotionMs < 1500 || stepCtr.active(now))) {   // keep sampling mid-walk
     static uint32_t tStep = 0;
     if (now - tStep >= 30) {
       tStep = now;
@@ -725,6 +731,7 @@ void loop() {
       if (imu.getAccelerometer(x, y, z)) {
         const float mag = sqrtf(x * x + y * y + z * z);
         stepCtr.feed(now, mag);
+        if (imuReadEvents() & 0x20) lastMotionMs = now;   // still moving: keep the fast window open
         walkRecord(now, mag);
       }
     }
