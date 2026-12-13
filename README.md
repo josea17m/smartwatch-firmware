@@ -44,13 +44,17 @@ C = plug/unplug the charger.
 ## Power design (0.3.0)
 
 - Screen off: light sleep, CPU at 80 MHz. Wake sources: touch INT, BOOT button, IMU INT2
-  (GPIO21, level change), and a timer (300 ms idle, 35 ms for 1.5 s after motion).
+  (GPIO21, level change), and a timer (300 ms idle, 100 ms for 1.5 s after motion, 35 ms only while a walk is being counted).
 - Night mode (23:00-07:00 by the watch clock): no raise to wake, no IMU wake-ups, 1 s naps, so turning
   over in bed neither keeps the CPU in short naps nor lights the panel. Touch, crown and power key still wake it.
 - QMI8658: accelerometer 62.5 Hz, hardware pedometer + any-motion on INT2. CTRL8 is forced to
   `0x92`: SensorLib's `enableMotionDetect()` also enables no-motion and significant-motion,
   which flooded INT2. A data-ready self-test at boot checks the INT2 wiring.
-- Screen on: 240 MHz; after 8 s without touch it dims to 1/3 brightness and drops to 80 MHz.
+- Screen on: 80 MHz while the face is static, 240 MHz only while a finger is down, an animation or
+  transition runs or the charging comets draw (back to 80 MHz after 600 ms). After 8 s without touch it dims to 1/3 brightness.
+- Touch is read over I2C only after an INT pulse (or while a finger is down); the loop sleeps up to 30 ms between LVGL timers.
+- Raise to wake is stricter (turn > ~30°, |a| within 0.10 g of 1 g, screen > ~44° above the horizon, polled every
+  100 ms) and a raise wake with no touch turns the screen off after 5 s. Default brightness is 140 (config v3 migrates a stored 200).
 - Speaker amplifier (NS4150B, GPIO46) held off. Wi-Fi only during the hourly sync. Failed syncs back off
   5 -> 15 -> 60 min (an unreachable router used to cost ~15 s of Wi-Fi at ~100 mA every 5 min and kept the CPU awake).
 - AXP2101 rails are logged at boot but never switched off: Waveshare publishes no rail map and
@@ -112,8 +116,8 @@ The log also prints `[nav]` (every swipe and crown press), `[raise]`, `[screen]`
 - BLE to the iPhone (time via the current-time service, notifications via ANCS) is the longer-term way to
   drop Wi-Fi; weather would need an iOS companion app.
 
-- Not yet tested on the wrist: step counting, raise to wake (turn > ~23° in 1.5 s, then still
-  with the screen > ~37° above the horizon), and the battery drain on battery (was ~10 %/h with the screen off before 0.3.0).
+- Not yet tested on the wrist: step counting, raise to wake (turn > ~30° in 1.5 s, then still
+  with the screen > ~44° above the horizon), and the battery drain on battery (was ~10 %/h with the screen off before 0.3.0).
 - Occasional phantom swipe right reported; swipes now need 70 px and the crown is debounced.
   Check the `[nav]` lines in the serial log the next time it happens.
 - Analog face still shows the step count at the bottom.

@@ -47,7 +47,7 @@ static uint32_t statFrames = 0, statFrameUs = 0, statTouchUs = 0, statRefrStart 
 void cfgLoad() {
   Preferences p;
   p.begin("watch", true);
-  cfg.brightness = p.getUChar("bri", 200);
+  cfg.brightness = p.getUChar("bri", 140);
   cfg.screenTimeoutS = p.getUShort("tmo", 15);
   cfg.h24 = p.getBool("h24", false);
   cfg.stepGoal = p.getUShort("goal", 8000);
@@ -55,7 +55,9 @@ void cfgLoad() {
   cfg.accent = p.getUChar("acc", 0);
   cfg.face = p.getUChar("face", 0);
   p.end();
-  if (ver < 2) { cfg.h24 = false; cfgSave(); }   // v0.3: the user asked for 12-hour time
+  if (ver < 2) cfg.h24 = false;                   // v0.3: the user asked for 12-hour time
+  if (ver < 3 && cfg.brightness == 200) cfg.brightness = 140;   // v3: new default 140 (200 was the old default; custom values stay)
+  if (ver < 3) cfgSave();
 }
 
 void cfgSave() {
@@ -67,7 +69,7 @@ void cfgSave() {
   p.putUChar("acc", cfg.accent);
   p.putUChar("face", cfg.face);
   p.putUShort("goal", cfg.stepGoal);
-  p.putUChar("cfgv", 2);
+  p.putUChar("cfgv", 3);
   p.end();
 }
 
@@ -407,9 +409,9 @@ static void stepsUpdate() {
   stepsBase = today; stepsChipStart = chip;
 }
 
-// Raise to wake: within the last 1.5 s the watch turned by more than ~35 degrees (arm hanging, resting
+// Raise to wake: within the last 1.5 s the watch turned by more than ~30 degrees (arm hanging, resting
 // on a desk, typing...) and now it is still, with the screen facing up/towards you (screen normal at
-// least ~45 degrees above the horizon). Samples carry timestamps, so 50 ms or 500 ms polling both work.
+// least ~45 degrees above the horizon). Samples carry timestamps, so 100 ms or 500 ms polling both work.
 struct RaiseSample { uint32_t t; float x, y, z; };
 static RaiseSample raiseHist[32];
 static uint8_t raiseN = 0, raiseHead = 0;
@@ -428,9 +430,9 @@ static bool raiseDetected() {
   raiseHead = (raiseHead + 1) % 32;
   if (raiseN < 32) raiseN++;
   if (raiseN < 2 || (int32_t)(now - raiseCooldownUntil) < 0) return false;
-  // One sample is enough: nearly still (the arm has stopped) with the screen at least ~37 degrees
-  // above the horizon. The old version waited for a second steady sample (~50 ms more).
-  if (fabsf(mag - 1.0f) > 0.15f || fabsf(cur.z) < 0.6f) return false;
+  // One sample is enough: nearly still (|a| within 0.10 g of 1 g, the arm has stopped) with the screen at
+  // least ~44 degrees above the horizon (|z| >= 0.7). Stricter than before (0.15 g, 0.6) to cut false wakes.
+  if (fabsf(mag - 1.0f) > 0.10f || fabsf(cur.z) < 0.7f) return false;
   float minDot = 1;
   for (uint8_t i = 0; i < raiseN; i++) {
     const RaiseSample &r = raiseHist[i];
@@ -438,7 +440,7 @@ static bool raiseDetected() {
     if (age < 60 || age > 1500) continue;
     minDot = min(minDot, r.x * cur.x + r.y * cur.y + r.z * cur.z);
   }
-  if (minDot > 0.92f) return false;                                     // turned less than ~23 degrees
+  if (minDot > 0.87f) return false;                                     // turned less than ~30 degrees
   Serial.printf("[raise] z=%.2f turned=%.0f deg, motion seen %lu ms ago\n", cur.z, acosf(max(-1.0f, minDot)) * 57.3f,
                 (unsigned long)(now - lastMotionMs));
   return true;
@@ -449,8 +451,24 @@ void hwSetBrightness(uint8_t v) { if (screenOn) { dimmed = false; dispBrightness
 void hwKeepAwake(bool on) { keepAwake = on; hwPoke(); }
 void hwPoke() { lastInteraction = millis(); }
 
-// Screen off: CPU 80 MHz (the SPI/I2C clocks come from the 80 MHz APB, so nothing else changes).
-// Screen on: 240 MHz for smooth animation.
+// CPU clock: 80 MHz whenever nothing moves (the SPI/I2C clocks come from the 80 MHz APB, so nothing else
+// changes), 240 MHz only while a finger is down, a transition/animation runs or the charging comets draw.
+// Always go through cpuFast() so the state stays consistent; it waits for the display DMA before switching.
+static bool cpuIsFast = true;       // the Arduino core boots at 240 MHz
+static uint32_t cpuBusyMs = 0;      // last time something moved
+static volatile bool touchDownNow = false;   // a finger is on the panel (set by touchRead)
+#define CPU_HOLD_MS 600             // hysteresis before dropping back to 80 MHz
+static void cpuFast(bool fast) {
+  if (fast == cpuIsFast) return;
+  dispWaitIdle();
+  setCpuFrequencyMhz(fast ? 240 : 80);
+  cpuIsFast = fast;
+}
+
+// Why the screen woke: a raise with no touch/button since then gets a short 5 s timeout (false wakes).
+#define RAISE_TIMEOUT_MS 5000
+static bool wokeByRaise = false;
+static uint32_t raiseWokeAt = 0;   // lastInteraction as set by screenSet: any later hwPoke() differs
 
 static void screenSet(bool on, const char *why) {
   if (on == screenOn) return;
@@ -461,7 +479,7 @@ static void screenSet(bool on, const char *why) {
   dimmed = false;
   if (on) {
     touchSleepSet(false);
-    setCpuFrequencyMhz(240);
+    cpuBusyMs = millis(); cpuFast(true);       // fast for the wake redraw; loop() drops to 80 MHz after CPU_HOLD_MS
     dispPower(true); dispBrightness(uiChargeActive() ? CHARGE_BRIGHTNESS : cfg.brightness);   // light first: the panel still holds the last frame
     lv_display_enable_invalidation(d, true);
     uiTick();                                  // fresh time/battery now, not at the next 1 s tick
@@ -471,20 +489,23 @@ static void screenSet(bool on, const char *why) {
     raiseReset();
     lv_display_enable_invalidation(d, false);   // no rendering while nobody can see it
     Serial.flush();
-    setCpuFrequencyMhz(80);
+    cpuFast(false);
   }
   hwPoke();
+  wokeByRaise = on && !strcmp(why, "raise");
+  raiseWokeAt = lastInteraction;
 }
 
 // ---------- light sleep while the screen is off ----------
 // Between checks the CPU sits in light sleep. Wake sources: touch INT (low), BOOT button (low), the IMU
-// INT2 line changing level, and a timer: 1 s normally (power key + alarms), 50 ms while the IMU says the
+// INT2 line changing level, and a timer: 1 s normally (power key + alarms), 100 ms while the IMU says the
 // watch is moving (to catch a raise quickly), 100 ms if the IMU interrupt is not available.
 // Never while on USB (the USB serial would drop) or while the net task has work.
 static uint32_t napMsTotal = 0, napWakes = 0;
+static volatile uint32_t touchIntCount = 0;
 static void IRAM_ATTR touchIsr();
 // Night mode (23:00-07:00 by the watch clock): no raise to wake, no IMU wake-ups, 1 s naps. Turning over in
-// bed otherwise keeps the CPU in 35 ms naps and can light the panel. Touch, crown and power key still wake it.
+// bed otherwise keeps the CPU in short naps and can light the panel. Touch, crown and power key still wake it.
 static bool nightOff = false;   // serial 'N': no night mode until the next reset (for tests at night)
 static bool nightQuiet() {
   struct tm t;
@@ -516,7 +537,10 @@ static void touchSleepSet(bool sleep) {
 static uint32_t napPeriodMs() {
   if (nightQuiet()) return 1000;
   if (!imuIntOk) return 100;
-  if (millis() - lastMotionMs < 1500 || stepCtr.active(millis())) return 35;
+  // Plain motion (raise detection): 100 ms. The step counter filters (tau 40 ms) need ~25 Hz, so 35 ms only
+  // while a walk is in progress (stepCtr.active).
+  if (stepCtr.active(millis())) return 35;
+  if (millis() - lastMotionMs < 1500) return 100;
   return imuAnyMotion ? 1000 : 300;
 }
 static void lightNap() {
@@ -545,6 +569,7 @@ static void lightNap() {
   if (touchWake) {
     gpio_wakeup_disable((gpio_num_t)TOUCH_INT);
     attachInterrupt(digitalPinToInterrupt(TOUCH_INT), touchIsr, FALLING);
+    if (!digitalRead(TOUCH_INT)) touchIntCount++;   // INT woke us and is still low: no falling edge will come, count it
   }
 }
 
@@ -603,15 +628,18 @@ static void statsPrint() {
 // Every fresh report pulses the INT line, so a press that brings no new INT pulse and no new
 // coordinates for TOUCH_STALE_MS is stale: treat it as released until the controller reports again.
 #define TOUCH_STALE_MS 150
-static volatile uint32_t touchIntCount = 0;
 static void IRAM_ATTR touchIsr() { touchIntCount++; }
 
 static void touchRead(lv_indev_t *, lv_indev_data_t *data) {
   int16_t x[5], y[5];
   const uint32_t t0 = micros();
-  bool down = hw.touchOk && !touchAsleep && touch.getPoint(x, y, 1) > 0;
-  statTouchUs += micros() - t0;
   static uint32_t seenInts = 0, freshMs = 0;
+  static bool wasDown = false;
+  // Skip the I2C read when the INT line is known to work, it has not pulsed since the last read and the
+  // finger was not down: a new report always pulses INT. While down we keep polling (stale-press logic).
+  const bool skipRead = touchIntCount > 0 && touchIntCount == seenInts && !wasDown;
+  bool down = hw.touchOk && !touchAsleep && !skipRead && touch.getPoint(x, y, 1) > 0;
+  statTouchUs += micros() - t0;
   static int16_t lastX = -1, lastY = -1;
   static bool stale = false;
   const uint32_t ints = touchIntCount, now = millis();
@@ -629,7 +657,7 @@ static void touchRead(lv_indev_t *, lv_indev_data_t *data) {
   }
   if (down && !screenOn) { screenSet(true, "touch"); swallowTouch = true; }
   if (down && !swallowTouch && uiChargeActive()) { chargeExitReq = true; swallowTouch = true; }
-  static bool wasDown = false;
+  touchDownNow = down;
   if (down != wasDown) { Serial.printf("[touch] %s %d,%d\n", down ? "down" : "up", down ? x[0] : 0, down ? y[0] : 0); wasDown = down; }
   if (!down) swallowTouch = false;
   if (down && !swallowTouch) {
@@ -715,14 +743,14 @@ void loop() {
     }
     uiTimerCheck();
   }
-  // Raise to wake: sampled at the nap period (50 ms while moving), not on the 100 ms UI tick.
+  // Raise to wake: sampled at the nap period (100 ms while moving), not on the 100 ms UI tick.
   // The IMU INT2 line toggles on motion/steps: any change means "moving" (also caught while awake on USB).
   static int imuLevel = -1;
   if (imuIntOk) {
     const int lv = digitalRead(IMU_INT2);
     if (lv != imuLevel) { if (imuLevel >= 0) { lastMotionMs = now; imuReadEvents(); } imuLevel = lv; }
   }
-  // Steps: sample |a| while the IMU reports motion (the CPU naps 35 ms then, so ~25 Hz), not at night.
+  // Steps: sample |a| while the IMU reports motion (the CPU naps 35 ms while a walk is active, so ~25 Hz), not at night.
   if (hw.imuOk && !nightQuiet() && (now - lastMotionMs < 1500 || stepCtr.active(now))) {   // keep sampling mid-walk
     static uint32_t tStep = 0;
     if (now - tStep >= 30) {
@@ -739,7 +767,7 @@ void loop() {
   if (!screenOn && !nightQuiet()) {
     static uint32_t tRaise = 0;
     const bool moving = !imuIntOk || now - lastMotionMs < 1500;
-    if (now - tRaise >= 30 && (moving || now - tRaise >= 280)) {   // fast while moving, slow fallback otherwise
+    if (now - tRaise >= 100 && (moving || now - tRaise >= 280)) {   // fast while moving, slow fallback otherwise
       tRaise = now;
       if (raiseDetected()) screenSet(true, "raise");
     }
@@ -807,30 +835,33 @@ void loop() {
   if (screenOn && uiChargeActive() != chargeLit) {
     chargeLit = uiChargeActive();
     dimmed = false;
-    dispWaitIdle();
-    setCpuFrequencyMhz(240);   // the comets redraw ~45 times a second: 80 MHz gave 6 fps, 240 MHz ~45
     dispBrightness(chargeLit ? CHARGE_BRIGHTNESS : cfg.brightness);
   }
 
   const int32_t idleMs = (int32_t)(millis() - lastInteraction);
-  if (screenOn && !keepAwake && idleMs > (int32_t)(cfg.screenTimeoutS * 1000UL)) {
+  uint32_t timeoutMs = cfg.screenTimeoutS * 1000UL;
+  if (wokeByRaise && lastInteraction == raiseWokeAt && !onCharger) timeoutMs = RAISE_TIMEOUT_MS;   // untouched raise wake
+  if (screenOn && !keepAwake && idleMs > (int32_t)timeoutMs) {
     if (!onCharger) screenSet(false, "timeout");
     else if (!uiChargeActive()) uiChargeView(true);
   }
   if (screenOn && !keepAwake && !uiChargeActive() && !dimmed && idleMs > DIM_AFTER_MS && cfg.screenTimeoutS * 1000UL > DIM_AFTER_MS + 2000) {
-    dimmed = true;   // nobody is touching it: dimmer panel, slower CPU (the face only changes once a second)
+    dimmed = true;   // nobody is touching it: dimmer panel (the CPU clock is handled by cpuFast below)
     dispBrightness(max<int>(12, cfg.brightness / 3));
-    dispWaitIdle();
-    setCpuFrequencyMhz(80);
   } else if (screenOn && dimmed && idleMs < DIM_AFTER_MS) {
     dimmed = false;
-    dispWaitIdle();
-    setCpuFrequencyMhz(240);
     dispBrightness(cfg.brightness);
   }
 
   const uint32_t lvT0 = micros();
-  uint32_t idle = (uiTransitionStep() || uiCombStep()) ? 0 : lv_timer_handler();
+  const bool animStep = uiTransitionStep() || uiCombStep();
+  uint32_t idle = animStep ? 0 : lv_timer_handler();
+  // 240 MHz only while something moves; 80 MHz after CPU_HOLD_MS of a static face.
+  if (screenOn) {
+    const uint32_t cn = millis();
+    if (touchDownNow || animStep || lv_anim_count_running() > 0 || uiChargeActive()) { cpuBusyMs = cn; cpuFast(true); }
+    else if (cn - cpuBusyMs > CPU_HOLD_MS) cpuFast(false);
+  } else cpuFast(false);
   statLvUs += micros() - lvT0;
   statLoops++;
   statLoopUs += micros() - loopT0;
@@ -840,7 +871,7 @@ void loop() {
     if (!hw.usb && !keepAwake && !netNeedsAwake()) lightNap();
     else delay(30);
   }
-  else if (idle > 1) delay(min<uint32_t>(idle, 5));
+  else if (idle > 1) delay(min<uint32_t>(idle, 30));   // LVGL's next timer bounds it (refresh period 16 ms)
   statDelayUs += micros() - dT0;
   lastLoopEnd = micros();
 }
