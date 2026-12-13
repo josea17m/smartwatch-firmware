@@ -89,6 +89,17 @@ The log also prints `[nav]` (every swipe and crown press), `[raise]`, `[screen]`
   that stays on while the ESP32 sleeps. Suspects: touch controller still scanning, AXP2101 rails feeding the
   audio codec/mics/SD, AMOLED supply (only sleep-in is sent). The AXP2101 cannot measure battery current, so
   each test is a drain-rate run or a meter in series with the battery.
+- **2026-12-13 (in progress, flashed):** Waveshare's schematic shows DCDC1 (VCC3V3) feeds everything and ALDO1
+  (A3V3) only the audio chips; at boot only those two rails were on and DCDC1 was already in its light-load mode,
+  so there was nothing to switch off at the PMU. Now: ES7210/ES8311 put to sleep over I2C (ES7210 regs 0x06/0x01
+  do not read back as written), I2S lines pulled down, touch controller asleep at night with the screen off,
+  idle naps 1 s once any-motion works. Battery log samples carry flags (touch off, night, motion). Not measured
+  yet: needs a night off the charger.
+- Motion fixed: SensorLib's `configMotion()` encodes thresholds wrong (50 mg became 0.5 g), so any-motion never
+  fired; written directly now (U3.5, 62.5 mg) and it fires on the wrist (197 events in a short walk). The chip's
+  hardware pedometer still counts 0 (QMI8658C, revision 0x7C), so steps are counted in software (`src/steps.h`).
+  First walk: ~12 of ~30 steps, shown late (6-step entry). Tune it with a recorded walk: serial `W` dumps the
+  last 4096 |a| samples; `N` turns night mode off until reset, for tests at night; `M<n>` sets the motion threshold.
 - Same log: the IMU never reported motion in 7 h (`motionAge` = uptime, pedometer 0) although the watch
   was picked up and its screen turned on 11 times. Any-motion on INT2 may not be firing.
 - Overnight drain was 100 % -> 45 % in ~12 h (~15 mA, ~4.6 %/h on the ~320 mAh cell), about 10x what light

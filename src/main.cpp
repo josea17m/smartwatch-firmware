@@ -8,6 +8,7 @@
 #include <esp_sleep.h>
 #include <driver/gpio.h>
 #include "disp.h"
+#include "steps.h"
 #define XPOWERS_CHIP_AXP2101
 #include <XPowersLib.h>
 #include "SensorPCF85063.hpp"
@@ -37,6 +38,8 @@ static bool swallowTouch = false;
 static volatile bool chargeExitReq = false;   // a touch on the charging screen: back to the face
 #define CHARGE_BRIGHTNESS 28                  // dim, always-on charging screen
 static bool clockValid = false;
+static bool touchAsleep = false;   // CST9217 in sleep mode (night, screen off): no tap to wake
+static void touchSleepSet(bool sleep);
 static uint32_t statTouchInts = 0, statTouchStale = 0;
 static uint32_t statFrames = 0, statFrameUs = 0, statTouchUs = 0, statRefrStart = 0, statLvUs = 0, statLoopUs = 0, statLoops = 0, statGapUs = 0, statDelayUs = 0, lastLoopEnd = 0;
 
@@ -74,6 +77,46 @@ static bool probe(int sda, int scl) {
   Wire.begin(sda, scl);
   Wire.beginTransmission(AXP2101_SLAVE_ADDRESS);
   return Wire.endTransmission() == 0;
+}
+
+static int i2cReadReg(uint8_t addr, uint8_t reg) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return -1;
+  Wire.requestFrom(addr, (uint8_t)1);
+  return Wire.available() ? Wire.read() : -1;
+}
+static bool i2cWriteReg(uint8_t addr, uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  Wire.write(val);
+  return Wire.endTransmission() == 0;
+}
+static int axpReg(uint8_t reg) { return i2cReadReg(AXP2101_SLAVE_ADDRESS, reg); }
+static void logRails(const char *when);
+
+// The audio chips are unused but powered: ES8311 codec (0x18) and ES7210 mic ADC (0x40, also drives the mic
+// bias). Put both into power-down, and pull the I2S lines down so their clock/data inputs never float (a floating
+// CMOS input can draw current). Register sequences: the stop/suspend writes of Espressif's esp-adf drivers for
+// these chips, not checked against the datasheets; the values read back are logged.
+#define I2S_MCLK 42
+#define I2S_SCLK 9
+#define I2S_LRCK 45
+#define I2S_DSDIN 8
+#define I2S_ASDOUT 10
+static void audioPowerDown() {
+  for (int p : {I2S_MCLK, I2S_SCLK, I2S_LRCK, I2S_DSDIN, I2S_ASDOUT}) pinMode(p, INPUT_PULLDOWN);
+  // (esp-adf also writes 0x00 = 0x07 last; on this chip that reset the registers back to 06=00 01=20, so it is left out)
+  static const uint8_t es7210[][2] = {{0x4B, 0xFF}, {0x4C, 0xFF}, {0x06, 0x07}, {0x40, 0x80}, {0x01, 0x7F}};
+  static const uint8_t es8311[][2] = {{0x32, 0x00}, {0x17, 0x00}, {0x0E, 0xFF}, {0x12, 0x02}, {0x14, 0x00},
+                                      {0x0D, 0xFA}, {0x15, 0x00}, {0x37, 0x08}, {0x45, 0x01}};
+  int ok7210 = 0, ok8311 = 0;
+  for (auto &w : es7210) ok7210 += i2cWriteReg(0x40, w[0], w[1]);
+  for (auto &w : es8311) ok8311 += i2cWriteReg(0x18, w[0], w[1]);
+  Serial.printf("[audio] ES7210 %d/%d writes ok (06=%02x 40=%02x 01=%02x), ES8311 %d/%d writes ok (0D=%02x 0E=%02x)\n",
+                ok7210, (int)(sizeof es7210 / 2), i2cReadReg(0x40, 0x06) & 0xFF, i2cReadReg(0x40, 0x40) & 0xFF,
+                i2cReadReg(0x40, 0x01) & 0xFF, ok8311, (int)(sizeof es8311 / 2), i2cReadReg(0x18, 0x0D) & 0xFF,
+                i2cReadReg(0x18, 0x0E) & 0xFF);
 }
 
 static void i2cInit() {
@@ -147,8 +190,30 @@ static void pmuInit() {
   const uint8_t cur = pmu.getChargerConstantCurr();
   pmu.setChargerConstantCurr(XPOWERS_AXP2101_CHG_CUR_300MA);
   Serial.printf("[pmu] charge current step %u -> %u (8 = 200 mA, 9 = 300 mA)\n", cur, pmu.getChargerConstantCurr());
-  // Rail map for future power work (Waveshare documents none of them): logged, never changed.
-  Serial.printf("[pmu] rails mV: DC1 %d/%d DC2 %d/%d DC3 %d/%d DC4 %d/%d DC5 %d/%d ALDO %d/%d %d/%d %d/%d %d/%d BLDO %d/%d %d/%d CPUS %d/%d DLDO %d/%d %d/%d\n",
+  // Rails, from Waveshare's schematic (ESP32-S3-Touch-AMOLED-1.75.pdf): DCDC1 = VCC3V3 feeds everything (ESP32,
+  // flash/PSRAM, display, touch, IMU, RTC, SD, ES8311 digital, speaker amp); ALDO1 = A3V3 feeds the ES7210 mic ADC
+  // (all its supplies) and the ES8311 analog supply. DCDC2-4, ALDO2-4, BLDO1-2, DLDO1-2 and CPUSLDO drive nothing:
+  // switch them off. ALDO1 stays on: the ES7210 runs its I2C pads from it, and an unpowered chip on the shared
+  // I2C bus could clamp SDA/SCL (PMU, touch and IMU live on the same bus). The audio chips are put to sleep over
+  // I2C instead (audioPowerDown). DCDC5 is left alone.
+  logRails("before");
+  pmu.disableDC2(); pmu.disableDC3(); pmu.disableDC4();
+  pmu.disableALDO2(); pmu.disableALDO3(); pmu.disableALDO4();
+  pmu.disableBLDO1(); pmu.disableBLDO2();
+  pmu.disableDLDO1(); pmu.disableDLDO2();
+  pmu.disableCPUSLDO();
+  // DCDC1 at light load: forced PWM (0x81 bit2) or CCM (0x80 bit6) keep the converter switching at full rate,
+  // which costs mA when the load is a sleeping ESP32. Let it drop to its light-load mode.
+  const int r80 = axpReg(0x80), r81 = axpReg(0x81);
+  pmu.settDC1WorkModeToPwm(0);
+  pmu.disableCCM();
+  Serial.printf("[pmu] 0x80 %02x -> %02x, 0x81 %02x -> %02x (DC1 forced PWM = 0x81 bit2, CCM = 0x80 bit6)\n",
+                r80, axpReg(0x80), r81, axpReg(0x81));
+  logRails("after");
+}
+
+static void logRails(const char *when) {
+  Serial.printf("[pmu] rails %s, on/mV: DC1 %d/%d DC2 %d/%d DC3 %d/%d DC4 %d/%d DC5 %d/%d ALDO %d/%d %d/%d %d/%d %d/%d BLDO %d/%d %d/%d CPUS %d/%d DLDO %d/%d %d/%d\n", when,
                 pmu.isEnableDC1(), pmu.getDC1Voltage(), pmu.isEnableDC2(), pmu.getDC2Voltage(), pmu.isEnableDC3(), pmu.getDC3Voltage(),
                 pmu.isEnableDC4(), pmu.getDC4Voltage(), pmu.isEnableDC5(), pmu.getDC5Voltage(),
                 pmu.isEnableALDO1(), pmu.getALDO1Voltage(), pmu.isEnableALDO2(), pmu.getALDO2Voltage(), pmu.isEnableALDO3(), pmu.getALDO3Voltage(),
@@ -179,6 +244,25 @@ static bool imuIntOk = false;               // INT2 seen working at boot (data-r
 static uint32_t lastMotionMs = 0;
 RTC_NOINIT_ATTR static uint32_t stepsMagic, stepsDayKey, stepsBase;   // survive a software reset
 static uint32_t stepsChipStart = 0;
+static StepCounter stepCtr;
+// Walk recorder for tuning the step counter: the last 4096 |a| samples taken for it (time, mg), dumped with 'W'.
+struct WalkSample { uint32_t t; uint16_t mg; };
+static WalkSample *walkRec = nullptr;
+static uint16_t walkN = 0, walkHead = 0;
+static void walkRecord(uint32_t t, float mag) {
+  if (!walkRec) walkRec = (WalkSample *)heap_caps_calloc(4096, sizeof(WalkSample), MALLOC_CAP_SPIRAM);
+  if (!walkRec) return;
+  walkRec[walkHead] = {t, (uint16_t)min(65535.0f, mag * 1000)};
+  walkHead = (walkHead + 1) % 4096;
+  if (walkN < 4096) walkN++;
+}
+static void walkDump() {
+  Serial.printf("[w] %u samples: ms mg (steps now %lu)\n", walkN, (unsigned long)stepCtr.total);
+  for (uint16_t i = 0; walkRec && i < walkN; i++) {
+    const WalkSample &w = walkRec[(walkHead + 4096 - walkN + i) % 4096];
+    Serial.printf("[w] %lu %u\n", (unsigned long)w.t, w.mg);
+  }
+}   // the chip's own pedometer never counts on this board (QMI8658C rev 0x7C)
 
 static uint32_t dayKey(const struct tm &t) { return (t.tm_year + 1900) * 1000 + t.tm_yday; }
 
@@ -197,11 +281,59 @@ static void imuWrite(uint8_t r, uint8_t v) {
   Wire.endTransmission();
 }
 
+// CTRL9 command with the STATUSINT.bit7 handshake (CTRL8.bit7 = 1, set by SensorLib's begin()).
+static bool imuCtrl9(uint8_t cmd) {
+  imuWrite(0x0A, cmd);
+  uint32_t t0 = millis();
+  uint8_t s;
+  while ((s = imuReg(0x2D)) == 0xEE || !(s & 0x80)) { if (millis() - t0 > 200) return false; delay(1); }
+  imuWrite(0x0A, 0x00);   // ack
+  t0 = millis();
+  while ((s = imuReg(0x2D)) == 0xEE || (s & 0x80)) { if (millis() - t0 > 200) return false; delay(1); }
+  return true;
+}
+
+// Any-motion setup, written here instead of SensorLib's configMotion(): its mgToBytes() puts the 5 fraction bits
+// in bits 7:3, but the thresholds are U3.5 (bits 7:5 integer g, bits 4:0 = 1/32 g), so "50 mg" became 0x10 = 0.5 g
+// per sample and no normal arm movement ever crossed it. thrRaw is the U3.5 byte (2 = 62.5 mg).
+static uint8_t imuMotionThr = 2;
+static bool imuConfigMotion(uint8_t thrRaw) {
+  const uint8_t c7 = imuReg(0x08);
+  imuWrite(0x08, c7 & ~0x03);   // accelerometer and gyro off while the motion engine is configured
+  imuWrite(0x0B, thrRaw); imuWrite(0x0C, thrRaw); imuWrite(0x0D, thrRaw);   // any-motion X, Y, Z
+  imuWrite(0x0E, 0xFF); imuWrite(0x0F, 0xFF); imuWrite(0x10, 0xFF);         // no-motion thresholds (not enabled)
+  imuWrite(0x11, 0x07);   // any-motion on X | Y | Z (OR); no-motion axes off
+  imuWrite(0x12, 0x01);   // first page
+  bool ok = imuCtrl9(0x0E);
+  imuWrite(0x0B, 1);                     // any-motion window: 1 sample
+  imuWrite(0x0C, 1);                     // no-motion window
+  imuWrite(0x0D, 1); imuWrite(0x0E, 0);  // significant-motion wait window
+  imuWrite(0x0F, 1); imuWrite(0x10, 0);  // significant-motion confirm window
+  imuWrite(0x12, 0x02);   // second page
+  ok = imuCtrl9(0x0E) && ok;
+  imuWrite(0x08, c7);
+  imuMotionThr = thrRaw;
+  return ok;
+}
+
+// Motion engine events (STATUS1 0x2F, cleared by reading it): 0x20 any-motion, 0x10 pedometer (as SensorLib maps them).
+static uint32_t imuEvents = 0, imuAnyMotion = 0, imuPedoEvents = 0;
+static uint8_t imuLastStatus1 = 0;
+static void imuReadEvents() {
+  const uint8_t s1 = imuReg(0x2F);
+  if (s1 == 0xEE || !s1) return;
+  imuLastStatus1 = s1;
+  imuEvents++;
+  if (s1 & 0x20) imuAnyMotion++;
+  if (s1 & 0x10) imuPedoEvents++;
+}
+
 static void imuInit() {
   for (uint8_t addr : {(uint8_t)QMI8658_L_SLAVE_ADDRESS, (uint8_t)QMI8658_H_SLAVE_ADDRESS}) {
     if (imu.begin(Wire, addr, hw.i2cSda, hw.i2cScl)) { hw.imuOk = true; imuAddr = addr; break; }
   }
   if (!hw.imuOk) return;
+  Serial.printf("[imu] chip id %02x revision %02x\n", imuReg(0x00), imuReg(0x01));
   imu.configAccelerometer(SensorQMI8658::ACC_RANGE_4G, SensorQMI8658::ACC_ODR_62_5Hz, SensorQMI8658::LPF_MODE_0);
   imu.enableAccelerometer();
 
@@ -220,9 +352,9 @@ static void imuInit() {
 
   // Step counter, tuned like SensorLib's example for ~62.5 Hz (windows are in samples).
   imu.configPedometer(50, 200, 100, 200, 20, 10, 0, 4);
-  // Any motion on any axis: 80 mg slope for 2 samples. No-motion is not used (thresholds unused).
-  imu.configMotion(SensorQMI8658::ANY_MOTION_EN_X | SensorQMI8658::ANY_MOTION_EN_Y | SensorQMI8658::ANY_MOTION_EN_Z,
-                   50, 50, 50, 1, 1, 1, 1, 1, 1, 1);   // 50 mg, 1 sample: flags a raise as soon as it starts
+  // Any motion on any axis: 62.5 mg slope for 1 sample, so a raise is flagged as soon as it starts.
+  const bool motionOk = imuConfigMotion(imuMotionThr);
+  Serial.printf("[imu] motion config %s, threshold byte %u\n", motionOk ? "ok" : "CTRL9 timeout", imuMotionThr);
   imu.enablePedometer(SensorQMI8658::INTERRUPT_PIN_2);
   imu.enableMotionDetect(SensorQMI8658::INTERRUPT_PIN_2);
   // enableMotionDetect() also turns on no-motion and significant-motion (CTRL8 bits 2, 3). No-motion
@@ -235,7 +367,7 @@ static void imuInit() {
   Serial.printf("[imu] INT2 self-test %d edges -> %s\n", edges, imuIntOk ? "interrupt wake" : "polling fallback");
 
   // Steps today = what the chip counted since boot + what was counted earlier today (kept in RTC RAM).
-  stepsChipStart = imu.getPedometerCounter();
+  stepsChipStart = stepCtr.total;
   if (stepsMagic != 0x57E95u) { stepsMagic = 0x57E95u; stepsDayKey = 0; stepsBase = 0; }
 }
 
@@ -243,16 +375,18 @@ static void imuDebug() {   // serial 'P'
   float x = 0, y = 0, z = 0;
   const bool ok = imu.getAccelerometer(x, y, z);
   const float mag = sqrtf(x * x + y * y + z * z);
-  Serial.printf("[imu] ok=%d acc %.2f %.2f %.2f |%.2f| face=%.2f steps chip=%lu today=%lu ctrl1=%02x ctrl2=%02x ctrl7=%02x ctrl8=%02x status0=%02x int2=%d motionAge=%lu\n",
-                ok, x, y, z, mag, mag > 0 ? fabsf(z) / mag : 0, (unsigned long)imu.getPedometerCounter(), (unsigned long)hw.steps,
-                imuReg(0x02), imuReg(0x03), imuReg(0x08), imuReg(0x09), imuReg(0x2E), digitalRead(IMU_INT2), (unsigned long)(millis() - lastMotionMs));
+  const uint8_t s1 = imuReg(0x2F);   // reading clears it
+  Serial.printf("[imu] ok=%d acc %.2f %.2f %.2f |%.2f| face=%.2f steps chip=%lu sw=%lu today=%lu ctrl1=%02x ctrl2=%02x ctrl7=%02x ctrl8=%02x status0=%02x status1=%02x int2=%d motionAge=%lu events=%lu any=%lu pedo=%lu last=%02x thr=%u rev=%02x\n",
+                ok, x, y, z, mag, mag > 0 ? fabsf(z) / mag : 0, (unsigned long)imu.getPedometerCounter(), (unsigned long)stepCtr.total, (unsigned long)hw.steps,
+                imuReg(0x02), imuReg(0x03), imuReg(0x08), imuReg(0x09), imuReg(0x2E), s1, digitalRead(IMU_INT2), (unsigned long)(millis() - lastMotionMs),
+                (unsigned long)imuEvents, (unsigned long)imuAnyMotion, (unsigned long)imuPedoEvents, imuLastStatus1, imuMotionThr, imuReg(0x01));
 }
 
 static void stepsUpdate() {
   if (!hw.imuOk) return;
   struct tm t;
   if (!clockNow(t)) return;
-  const uint32_t chip = imu.getPedometerCounter();
+  const uint32_t chip = stepCtr.total;
   const uint32_t key = dayKey(t);
   if (key != stepsDayKey) {   // new day (or first valid clock): start from zero
     stepsDayKey = key; stepsBase = 0; stepsChipStart = chip;
@@ -320,6 +454,7 @@ static void screenSet(bool on, const char *why) {
   lv_display_t *d = lv_display_get_default();
   dimmed = false;
   if (on) {
+    touchSleepSet(false);
     setCpuFrequencyMhz(240);
     dispPower(true); dispBrightness(uiChargeActive() ? CHARGE_BRIGHTNESS : cfg.brightness);   // light first: the panel still holds the last frame
     lv_display_enable_invalidation(d, true);
@@ -344,21 +479,48 @@ static uint32_t napMsTotal = 0, napWakes = 0;
 static void IRAM_ATTR touchIsr();
 // Night mode (23:00-07:00 by the watch clock): no raise to wake, no IMU wake-ups, 1 s naps. Turning over in
 // bed otherwise keeps the CPU in 35 ms naps and can light the panel. Touch, crown and power key still wake it.
+static bool nightOff = false;   // serial 'N': no night mode until the next reset (for tests at night)
 static bool nightQuiet() {
   struct tm t;
-  if (!clockNow(t)) return false;
+  if (nightOff || !clockNow(t)) return false;
   return t.tm_hour >= 23 || t.tm_hour < 7;
 }
+// Night with the screen off: the touch controller sleeps instead of scanning the panel (it then cannot wake the
+// watch; crown and power key still do). The library's sleep() leaves INT and RST as open-drain outputs: INT goes
+// back to a pulled-up input and RST is driven high so it cannot float into a reset. Waking it is a reset pulse.
+static void touchSleepSet(bool sleep) {
+  if (!hw.touchOk || sleep == touchAsleep) return;
+  touchAsleep = sleep;
+  if (sleep) {
+    detachInterrupt(digitalPinToInterrupt(TOUCH_INT));
+    touch.sleep();
+    pinMode(TOUCH_INT, INPUT_PULLUP);
+    pinMode(TOUCH_RST, OUTPUT);
+    digitalWrite(TOUCH_RST, HIGH);
+  } else {
+    touch.wakeup();
+    pinMode(TOUCH_INT, INPUT);
+    attachInterrupt(digitalPinToInterrupt(TOUCH_INT), touchIsr, FALLING);
+  }
+  Serial.printf("[touch] %s\n", sleep ? "sleep" : "wake");
+}
+
+// Idle naps: 1 s once the IMU's any-motion interrupt has been seen working (a raise starts with motion, which
+// wakes the CPU at once), 300 ms until then so a raise is still caught by polling.
 static uint32_t napPeriodMs() {
   if (nightQuiet()) return 1000;
   if (!imuIntOk) return 100;
-  return millis() - lastMotionMs < 1500 ? 35 : 300;   // 35 ms while moving; 300 ms idle also bounds raise latency if an IMU interrupt is missed
+  if (millis() - lastMotionMs < 1500) return 35;
+  return imuAnyMotion ? 1000 : 300;
 }
 static void lightNap() {
   dispWaitIdle();
   Serial.flush();
-  if (hw.touchOk) detachInterrupt(digitalPinToInterrupt(TOUCH_INT));
-  gpio_wakeup_enable((gpio_num_t)TOUCH_INT, GPIO_INTR_LOW_LEVEL);
+  const bool touchWake = hw.touchOk && !touchAsleep;
+  if (touchWake) {
+    detachInterrupt(digitalPinToInterrupt(TOUCH_INT));
+    gpio_wakeup_enable((gpio_num_t)TOUCH_INT, GPIO_INTR_LOW_LEVEL);
+  }
   gpio_wakeup_enable((gpio_num_t)BTN_BOOT, GPIO_INTR_LOW_LEVEL);
   const int imuLevel = digitalRead(IMU_INT2);
   const bool imuWake = imuIntOk && !nightQuiet();
@@ -369,40 +531,44 @@ static void lightNap() {
   esp_light_sleep_start();
   napMsTotal += (esp_timer_get_time() - t0) / 1000;
   napWakes++;
-  gpio_wakeup_disable((gpio_num_t)TOUCH_INT);
   gpio_wakeup_disable((gpio_num_t)BTN_BOOT);
   if (imuWake) {
     gpio_wakeup_disable((gpio_num_t)IMU_INT2);
     if (digitalRead(IMU_INT2) != imuLevel) lastMotionMs = millis();
   }
-  if (hw.touchOk) attachInterrupt(digitalPinToInterrupt(TOUCH_INT), touchIsr, FALLING);
+  if (touchWake) {
+    gpio_wakeup_disable((gpio_num_t)TOUCH_INT);
+    attachInterrupt(digitalPinToInterrupt(TOUCH_INT), touchIsr, FALLING);
+  }
 }
 
 // Battery log: one sample a minute for the last 12 h, dumped with the serial command 'B'.
-struct BattSample { uint16_t minute, mv; uint8_t pct, sleptPct; bool usb, screen; uint16_t wakes; uint8_t syncs, screenOns; };
+// flags: bit0 touch asleep, bit1 night mode, bit2 IMU motion seen this minute.
+struct BattSample { uint16_t minute, mv; uint8_t pct, sleptPct; bool usb, screen; uint16_t wakes; uint8_t syncs, screenOns, flags; };
 static BattSample *battLog = nullptr;   // PSRAM: internal RAM is reserved for Wi-Fi/TLS
 static uint16_t battLogN = 0, battLogHead = 0;
 static void battLogTick() {
-  static uint32_t lastMs = 0, lastNap = 0, lastWakes = 0, lastSyncs = 0, lastOns = 0;
+  static uint32_t lastMs = 0, lastNap = 0, lastWakes = 0, lastSyncs = 0, lastOns = 0, lastEvents = 0;
   const uint32_t now = millis();
   if (!battLog) battLog = (BattSample *)heap_caps_calloc(720, sizeof(BattSample), MALLOC_CAP_SPIRAM);
   if (!battLog || (lastMs && now - lastMs < 60000)) return;
   const uint32_t span = lastMs ? now - lastMs : 1;
+  const uint8_t flags = (touchAsleep ? 1 : 0) | (nightQuiet() ? 2 : 0) | (imuEvents != lastEvents ? 4 : 0);
   BattSample s = {(uint16_t)(now / 60000), (uint16_t)hw.battMv, (uint8_t)hw.battPercent,
                   (uint8_t)min<uint32_t>(100, (napMsTotal - lastNap) * 100 / span), hw.usb, screenOn,
                   (uint16_t)min<uint32_t>(65535, napWakes - lastWakes),
-                  (uint8_t)min<uint32_t>(255, netSyncAttempts() - lastSyncs), (uint8_t)min<uint32_t>(255, screenOnCount - lastOns)};
-  lastSyncs = netSyncAttempts(); lastOns = screenOnCount;
+                  (uint8_t)min<uint32_t>(255, netSyncAttempts() - lastSyncs), (uint8_t)min<uint32_t>(255, screenOnCount - lastOns), flags};
+  lastSyncs = netSyncAttempts(); lastOns = screenOnCount; lastEvents = imuEvents;
   lastMs = now; lastNap = napMsTotal; lastWakes = napWakes;
   battLog[battLogHead] = s;
   battLogHead = (battLogHead + 1) % 720;
   if (battLogN < 720) battLogN++;
 }
 static void battLogDump() {
-  Serial.printf("[batt] %u samples: minute mV %% slept%% usb screen wakes wifiTries screenOns\n", battLogN);
+  Serial.printf("[batt] %u samples: minute mV %% slept%% usb screen wakes wifiTries screenOns flags(1 touchOff 2 night 4 motion)\n", battLogN);
   for (uint16_t i = 0; battLog && i < battLogN; i++) {
     const BattSample &s = battLog[(battLogHead + 720 - battLogN + i) % 720];
-    Serial.printf("[batt] %u %u %u %u %u %u %u %u %u\n", s.minute, s.mv, s.pct, s.sleptPct, s.usb, s.screen, s.wakes, s.syncs, s.screenOns);
+    Serial.printf("[batt] %u %u %u %u %u %u %u %u %u %u\n", s.minute, s.mv, s.pct, s.sleptPct, s.usb, s.screen, s.wakes, s.syncs, s.screenOns, s.flags);
   }
 }
 
@@ -437,7 +603,7 @@ static void IRAM_ATTR touchIsr() { touchIntCount++; }
 static void touchRead(lv_indev_t *, lv_indev_data_t *data) {
   int16_t x[5], y[5];
   const uint32_t t0 = micros();
-  bool down = hw.touchOk && touch.getPoint(x, y, 1) > 0;
+  bool down = hw.touchOk && !touchAsleep && touch.getPoint(x, y, 1) > 0;
   statTouchUs += micros() - t0;
   static uint32_t seenInts = 0, freshMs = 0;
   static int16_t lastX = -1, lastY = -1;
@@ -486,6 +652,7 @@ void setup() {
 
   i2cInit();
   pmuInit();
+  audioPowerDown();
   pmuRead();
   rtcInit();
   imuInit();
@@ -547,7 +714,20 @@ void loop() {
   static int imuLevel = -1;
   if (imuIntOk) {
     const int lv = digitalRead(IMU_INT2);
-    if (lv != imuLevel) { if (imuLevel >= 0) lastMotionMs = now; imuLevel = lv; }
+    if (lv != imuLevel) { if (imuLevel >= 0) { lastMotionMs = now; imuReadEvents(); } imuLevel = lv; }
+  }
+  // Steps: sample |a| while the IMU reports motion (the CPU naps 35 ms then, so ~25 Hz), not at night.
+  if (hw.imuOk && !nightQuiet() && now - lastMotionMs < 1500) {
+    static uint32_t tStep = 0;
+    if (now - tStep >= 30) {
+      tStep = now;
+      float x, y, z;
+      if (imu.getAccelerometer(x, y, z)) {
+        const float mag = sqrtf(x * x + y * y + z * z);
+        stepCtr.feed(now, mag);
+        walkRecord(now, mag);
+      }
+    }
   }
   if (!screenOn && !nightQuiet()) {
     static uint32_t tRaise = 0;
@@ -573,6 +753,20 @@ void loop() {
     const int c = Serial.read();
     if (c == 'B') { battLogDump(); continue; }
     if (c == 'P') { imuDebug(); continue; }   // battery log, leaves the screen alone
+    if (c == 'W') { walkDump(); continue; }
+    if (c == 'N') { nightOff = !nightOff; Serial.printf("[night] mode %s until reset\n", nightOff ? "OFF" : "on"); continue; }
+    if (c == 'M') {   // 'M<n>': any-motion threshold byte (U3.5 g), e.g. M2 = 62.5 mg
+      uint32_t v = 0, t0 = millis();
+      while (millis() - t0 < 300) {
+        const int d = Serial.read();
+        if (d < 0) continue;
+        if (d < '0' || d > '9') break;
+        v = v * 10 + (d - '0');
+      }
+      v = constrain(v, 1u, 255u);
+      Serial.printf("[imu] motion threshold %lu -> %s\n", (unsigned long)v, imuConfigMotion(v) ? "ok" : "CTRL9 timeout");
+      continue;
+    }
     screenSet(true, "serial"); uiDebugCmd(c); hwPoke();
     traceStart = millis(); traceUntil = traceStart + 240; traceFrames = 0; traceWorst = 0;   // transitions last 220 ms
   }
@@ -634,6 +828,7 @@ void loop() {
   statLoops++;
   statLoopUs += micros() - loopT0;
   const uint32_t dT0 = micros();
+  touchSleepSet(!screenOn && !hw.usb && nightQuiet());
   if (!screenOn) {
     if (!hw.usb && !keepAwake && !netNeedsAwake()) lightNap();
     else delay(30);
