@@ -834,7 +834,9 @@ static const uint16_t TIMEOUTS[] = {10, 15, 30, 60};
 static const uint8_t LEVELS[] = {64, 128, 191, 255};   // 25/50/75/100 %
 
 struct StRow { lv_obj_t *value; };
-static StRow stBright, stTimeoutRow, stGoalRow;
+static StRow stBright, stTimeoutRow, stGoalRow, stCalRow;
+static const char *stCalMsg = nullptr;   // short refusal text shown in the Battery test row
+static uint32_t stCalMsgUntil = 0;
 
 static void stShow() {
   lv_label_set_text_fmt(stBright.value, "%d%%", (cfg.brightness * 100 + 127) / 255);
@@ -842,6 +844,19 @@ static void stShow() {
   char b[16];
   fmtThousands(b, sizeof b, cfg.stepGoal);
   lv_label_set_text(stGoalRow.value, b);
+  if (calActive()) lv_label_set_text_fmt(stCalRow.value, "On %lu min", (unsigned long)calRecords());
+  else if (stCalMsg && millis() < stCalMsgUntil) lv_label_set_text(stCalRow.value, stCalMsg);
+  else lv_label_set_text(stCalRow.value, "Off");
+}
+static void stTimer(lv_timer_t *) { stShow(); }
+// Battery test: tap to start (off USB only), tap again to stop. The test also ends with the power key or on USB.
+static void stCal(lv_event_t *) {
+  if (calActive()) { calStop("settings"); stCalMsg = nullptr; stShow(); return; }
+  const CalStart r = calStart();
+  if (r == CAL_OK) { uiBackToFace(); return; }   // run it on the normal face
+  stCalMsg = r == CAL_ON_USB ? "Unplug USB" : r == CAL_NO_BATT ? "No battery" : "Flash error";
+  stCalMsgUntil = millis() + 3000;
+  stShow();
 }
 static void stGoal(lv_event_t *) {
   static const uint16_t g[] = {5000, 6000, 8000, 10000, 12000, 15000};
@@ -915,11 +930,13 @@ lv_obj_t *appSettings() {
   lv_obj_set_style_bg_color(sw, GREEN, LV_PART_INDICATOR | LV_STATE_CHECKED);
   if (cfg.h24) lv_obj_add_state(sw, LV_STATE_CHECKED);
   lv_obj_add_event_cb(sw, st24h, LV_EVENT_VALUE_CHANGED, nullptr);
+  pill(s, "Battery test", stCal, &stCalRow.value);
   lv_obj_t *wv;
   pill(s, "Wi-Fi", stWifi, &wv, net.ssid[0] ? net.ssid : "Off");
   lv_label_set_long_mode(wv, LV_LABEL_LONG_DOT);
   lv_obj_set_style_max_width(wv, 150, 0);
   stShow();
+  screenTimer(s, stTimer, 1000);
 
   lv_obj_t *ab = uiLabel(s, &lv_font_montserrat_12, GREY, "Version " FW_VERSION);
   lv_obj_set_style_pad_top(ab, 12, 0);

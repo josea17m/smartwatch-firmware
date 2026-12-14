@@ -4,6 +4,7 @@
 #include "watch.h"
 #include <Wire.h>
 #include <Preferences.h>
+#include <LittleFS.h>
 #include <sys/time.h>
 #include <esp_sleep.h>
 #include <driver/gpio.h>
@@ -33,6 +34,11 @@ HwState hw;
 
 static bool screenOn = true;
 static bool keepAwake = false;
+// Battery calibration test (see calStart): screen pinned on at a fixed brightness, one record a minute in flash.
+static bool calRunning = false;
+#define CAL_BRIGHTNESS 140
+static inline uint8_t faceBrightness() { return calRunning ? CAL_BRIGHTNESS : cfg.brightness; }
+static inline bool awakeLocked() { return keepAwake || calRunning; }   // hwKeepAwake() callers (Wi-Fi portal...) must not release the test
 static uint32_t lastInteraction = 0;
 static bool swallowTouch = false;
 static volatile bool chargeExitReq = false;   // a touch on the charging screen: back to the face
@@ -223,14 +229,81 @@ static void logRails(const char *when) {
                 pmu.isEnableCPUSLDO(), pmu.getCPUSLDOVoltage(), pmu.isEnableDLDO1(), pmu.getDLDO1Voltage(), pmu.isEnableDLDO2(), pmu.getDLDO2Voltage());
 }
 
+// ---- Displayed battery percentage ----
+// hw.battPercentRaw is the voltage-table estimate (battPctFromMv, below); hw.battPercent (what the UI shows) is
+// rate-limited and one-directional per mode, so load spikes and plugging/unplugging never make it jump:
+//   discharging: only down, 1 % per 30 s. Up only if raw > shown + 4 for 2 min (wrong seed after a reboot).
+//   charging (TRI/PRE/CC/CV): only up, 1 % per 20 s, never past raw.
+//   charger done: ramp to 100 at 1 % per 10 s regardless of raw.
+// Mode changes keep the shown value and restart the step timers, so plugging/unplugging never jumps.
+enum PctMode : uint8_t { PM_DISCHARGE, PM_CHARGE, PM_DONE };
+static void battSmooth(bool present, int raw, bool charging, bool chgDone) {
+  static bool seeded = false;
+  static uint8_t mode = PM_DISCHARGE;
+  static uint32_t lastStep = 0, riseSince = 0;
+  const uint32_t now = millis();
+  if (!present || raw < 0) {
+    if (!present) { seeded = false; hw.battPercent = hw.battPercentRaw = 0; }
+    return;
+  }
+  hw.battPercentRaw = raw = min(raw, 100);
+  const uint8_t m = chgDone ? PM_DONE : charging ? PM_CHARGE : PM_DISCHARGE;
+  if (!seeded) {   // boot (or battery just connected): start from the gauge
+    seeded = true; mode = m; hw.battPercent = raw; lastStep = now; riseSince = 0;
+    return;
+  }
+  if (m != mode) { mode = m; lastStep = now; riseSince = 0; }
+  const int before = hw.battPercent;
+  int &shown = hw.battPercent;
+  if (mode == PM_DISCHARGE) {
+    if (raw < shown && now - lastStep >= 30000) { shown--; lastStep = now; }
+    if (raw - shown >= 5) {
+      if (!riseSince) riseSince = now;
+      else if (now - riseSince >= 120000) { shown = raw; riseSince = 0; }
+    } else riseSince = 0;
+  } else if (mode == PM_CHARGE) {
+    if (raw > shown && now - lastStep >= 20000) { shown++; lastStep = now; }
+  } else if (shown < 100 && now - lastStep >= 10000) { shown++; lastStep = now; }
+  shown = constrain(shown, 0, 100);
+  if (shown != before) Serial.printf("[batt] shown %d%% raw %d%% (%s)\n", shown, raw, mode == PM_DISCHARGE ? "discharge" : mode == PM_CHARGE ? "charge" : "charge done");
+}
+
+// Percent from battery voltage, measured on this cell (EEMB LP402535, 320 mAh): Settings > Battery test on 2026-12-14,
+// full charge to cutoff at a constant load (screen on, brightness 140), 8.2 h, true % = share of the run time left.
+// The AXP2101 gauge read far low mid-range on that run (26 % when 51 % was left, 16 % at 39 %), so it is not used.
+// Load sag is small at these currents (~40 mA x ~0.2 ohm = ~8 mV, about 1 %).
+static const uint16_t BATT_MV[] = {4097, 4049, 3996, 3948, 3895, 3840, 3791, 3745, 3703, 3669, 3645,
+                                   3626, 3610, 3594, 3575, 3555, 3526, 3492, 3450, 3380, 3302, 3138, 3083};
+static const uint8_t BATT_PCT[] = {100, 95, 90, 85, 80, 75, 70, 65, 60, 55, 50, 45, 40, 35, 30, 25, 20, 15, 10, 5, 3, 1, 0};
+static int battPctFromMv(int mv) {
+  if (mv >= BATT_MV[0]) return 100;
+  for (uint8_t i = 1; i < sizeof(BATT_MV) / sizeof(BATT_MV[0]); i++)
+    if (mv >= BATT_MV[i])
+      return BATT_PCT[i] + (BATT_PCT[i - 1] - BATT_PCT[i]) * (mv - BATT_MV[i]) / (BATT_MV[i - 1] - BATT_MV[i]);
+  return 0;
+}
+// While charging the charger lifts the cell voltage: plugging in raised it ~180 mV at once (3736 -> 3914 mV on
+// 2026-12-13), so the CC/pre-charge phases subtract that. In CV the cell is held at 4.20 V; the same offset gives
+// ~93 % and the "done" ramp takes it to 100. Charging values are an estimate; discharging is the measured curve.
+#define BATT_CHG_OFFSET_MV 170
+
 static void pmuRead() {
   if (!hw.pmuOk) return;
   hw.battPresent = pmu.isBatteryConnect();
   hw.charging = pmu.isCharging();
   hw.usb = pmu.isVbusIn();
-  hw.battPercent = hw.battPresent ? pmu.getBatteryPercent() : 0;
   hw.battMv = pmu.getBattVoltage();
   hw.chipTemp = (int)pmu.getTemperature();
+  // STATUS2 bits 2:0: 0 tri-charge, 1 pre-charge, 2 CC, 3 CV, 4 done, 5 not charging (XPowersLib getChargerStatus()).
+  // isCharging() is the battery-current direction bit, which reads "standby" once the charger terminates.
+  const xpowers_chg_status_t st = pmu.getChargerStatus();
+  const bool done = hw.usb && st == XPOWERS_AXP2101_CHG_DONE_STATE;
+  const bool charging = hw.charging || (hw.usb && st <= XPOWERS_AXP2101_CHG_CV_STATE);
+  // Voltage readings jump by tens of mV with load spikes: average over ~20 readings (one a second while awake).
+  static float mvAvg = 0;
+  if (hw.battPresent && hw.battMv > 2500) mvAvg = mvAvg > 0 ? mvAvg + (hw.battMv - mvAvg) * 0.05f : hw.battMv;
+  const int mvEff = (int)mvAvg - (charging && !done ? BATT_CHG_OFFSET_MV : 0);
+  battSmooth(hw.battPresent, hw.battPresent && mvAvg > 0 ? battPctFromMv(mvEff) : 0, charging, done);
 }
 
 static bool dimmed = false;
@@ -447,7 +520,7 @@ static bool raiseDetected() {
 }
 
 // ---------- display ----------
-void hwSetBrightness(uint8_t v) { if (screenOn) { dimmed = false; dispBrightness(v); } }
+void hwSetBrightness(uint8_t v) { if (screenOn) { dimmed = false; dispBrightness(calRunning ? CAL_BRIGHTNESS : v); } }
 void hwKeepAwake(bool on) { keepAwake = on; hwPoke(); }
 void hwPoke() { lastInteraction = millis(); }
 
@@ -480,7 +553,7 @@ static void screenSet(bool on, const char *why) {
   if (on) {
     touchSleepSet(false);
     cpuBusyMs = millis(); cpuFast(true);       // fast for the wake redraw; loop() drops to 80 MHz after CPU_HOLD_MS
-    dispPower(true); dispBrightness(uiChargeActive() ? CHARGE_BRIGHTNESS : cfg.brightness);   // light first: the panel still holds the last frame
+    dispPower(true); dispBrightness(uiChargeActive() ? CHARGE_BRIGHTNESS : faceBrightness());   // light first: the panel still holds the last frame
     lv_display_enable_invalidation(d, true);
     uiTick();                                  // fresh time/battery now, not at the next 1 s tick
     lv_obj_invalidate(lv_screen_active());   // redraw whatever changed while it was dark
@@ -573,15 +646,16 @@ static void lightNap() {
   }
 }
 
-// Battery log: one sample a minute for the last 12 h, dumped with the serial command 'B'.
+// Battery log: one sample a minute for the last 48 h (2880 samples, PSRAM), dumped with the serial command 'B'.
 // flags: bit0 touch asleep, bit1 night mode, bit2 IMU motion seen this minute.
 struct BattSample { uint16_t minute, mv; uint8_t pct, sleptPct; bool usb, screen; uint16_t wakes; uint8_t syncs, screenOns, flags; };
+#define BATT_LOG_N 2880   // 48 h at one sample a minute (~50 KB of PSRAM)
 static BattSample *battLog = nullptr;   // PSRAM: internal RAM is reserved for Wi-Fi/TLS
 static uint16_t battLogN = 0, battLogHead = 0;
 static void battLogTick() {
   static uint32_t lastMs = 0, lastNap = 0, lastWakes = 0, lastSyncs = 0, lastOns = 0, lastEvents = 0;
   const uint32_t now = millis();
-  if (!battLog) battLog = (BattSample *)heap_caps_calloc(720, sizeof(BattSample), MALLOC_CAP_SPIRAM);
+  if (!battLog) battLog = (BattSample *)heap_caps_calloc(BATT_LOG_N, sizeof(BattSample), MALLOC_CAP_SPIRAM);
   if (!battLog || (lastMs && now - lastMs < 60000)) return;
   const uint32_t span = lastMs ? now - lastMs : 1;
   const uint8_t flags = (touchAsleep ? 1 : 0) | (nightQuiet() ? 2 : 0) | (imuEvents != lastEvents ? 4 : 0);
@@ -592,15 +666,80 @@ static void battLogTick() {
   lastSyncs = netSyncAttempts(); lastOns = screenOnCount; lastEvents = imuEvents;
   lastMs = now; lastNap = napMsTotal; lastWakes = napWakes;
   battLog[battLogHead] = s;
-  battLogHead = (battLogHead + 1) % 720;
-  if (battLogN < 720) battLogN++;
+  battLogHead = (battLogHead + 1) % BATT_LOG_N;
+  if (battLogN < BATT_LOG_N) battLogN++;
 }
 static void battLogDump() {
   Serial.printf("[batt] %u samples: minute mV %% slept%% usb screen wakes wifiTries screenOns flags(1 touchOff 2 night 4 motion)\n", battLogN);
   for (uint16_t i = 0; battLog && i < battLogN; i++) {
-    const BattSample &s = battLog[(battLogHead + 720 - battLogN + i) % 720];
+    const BattSample &s = battLog[(battLogHead + BATT_LOG_N - battLogN + i) % BATT_LOG_N];
     Serial.printf("[batt] %u %u %u %u %u %u %u %u %u %u\n", s.minute, s.mv, s.pct, s.sleptPct, s.usb, s.screen, s.wakes, s.syncs, s.screenOns, s.flags);
   }
+}
+
+// ---- Battery calibration test ----
+// Started from Settings > Battery test (off USB only). Keeps the screen on at CAL_BRIGHTNESS and appends one record a
+// minute to /cal.bin on LittleFS, so the discharge curve survives the watch dying. Ends on: Settings row tapped again,
+// power key, USB plugged in, or 48 h of records. A reset/brown-out never resumes it; the file stays until the next start.
+// Filesystem: the default 16 MB table has a 3.4 MB "spiffs"-type data partition nothing else uses; LittleFS mounts it
+// (formatting only that partition on first use). NVS (settings, Wi-Fi) is a separate partition and is never touched.
+#define CAL_FILE "/cal.bin"
+#define CAL_MAX_RECORDS 2880   // 48 h
+struct __attribute__((packed)) CalRecord { uint32_t sec; uint16_t mv; uint8_t raw, shown, flags; };   // 9 bytes; flags bit0 charging, bit1 screen on
+static bool calFsOk = false;
+static uint32_t calStartMs = 0, calCountN = 0;
+static bool calMount() {
+  if (!calFsOk) calFsOk = LittleFS.begin(true, "/littlefs", 5, "spiffs");
+  return calFsOk;
+}
+static void calAppend() {
+  CalRecord r = {(uint32_t)((millis() - calStartMs) / 1000), (uint16_t)hw.battMv, (uint8_t)max(0, hw.battPercentRaw),
+                 (uint8_t)max(0, hw.battPercent), (uint8_t)((hw.charging ? 1 : 0) | (screenOn ? 2 : 0))};
+  File f = LittleFS.open(CAL_FILE, FILE_APPEND);
+  if (f) { f.write((const uint8_t *)&r, sizeof r); f.close(); calCountN++; }
+  else Serial.println("[cal] ERROR: cannot append");
+}
+bool calActive() { return calRunning; }
+uint32_t calRecords() { return calCountN; }
+void calStop(const char *why) {
+  if (!calRunning) return;
+  calRunning = false;
+  hwKeepAwake(false);
+  if (screenOn && !uiChargeActive()) { dimmed = false; dispBrightness(cfg.brightness); }
+  Serial.printf("[cal] stopped (%s) after %lu records\n", why, (unsigned long)calCountN);
+}
+CalStart calStart() {
+  if (hw.usb) return CAL_ON_USB;
+  if (!hw.battPresent) return CAL_NO_BATT;
+  if (!calMount()) return CAL_FS_ERROR;
+  LittleFS.remove(CAL_FILE);   // a new test replaces the old records
+  calCountN = 0;
+  calStartMs = millis();
+  calRunning = true;
+  hwKeepAwake(true);
+  if (!screenOn) screenSet(true, "battery test");
+  dimmed = false; dispBrightness(CAL_BRIGHTNESS);
+  calAppend();
+  Serial.printf("[cal] started: 1 record/min to " CAL_FILE ", brightness %d\n", CAL_BRIGHTNESS);
+  return CAL_OK;
+}
+static void calTick() {   // once a second
+  if (!calRunning) return;
+  if (hw.usb) { calStop("USB plugged in"); return; }
+  if (calCountN >= CAL_MAX_RECORDS) { calStop("48 h of records"); return; }
+  if (millis() - calStartMs >= calCountN * 60000UL) calAppend();   // anchored to the start: no drift
+}
+static void calDump() {
+  if (!calMount()) { Serial.println("[cal] ERROR: filesystem not available"); return; }
+  File f = LittleFS.open(CAL_FILE, FILE_READ);
+  const uint32_t n = f ? f.size() / sizeof(CalRecord) : 0;   // a record cut short by the battery dying is ignored
+  Serial.printf("[cal] records=%lu max=%d active=%d\n", (unsigned long)n, CAL_MAX_RECORDS, calRunning);
+  Serial.println("[cal] sec,mv,raw,shown,flags");
+  CalRecord r;
+  for (uint32_t i = 0; i < n && f.read((uint8_t *)&r, sizeof r) == sizeof r; i++)
+    Serial.printf("[cal] %lu,%u,%u,%u,%u\n", (unsigned long)r.sec, r.mv, r.raw, r.shown, r.flags);
+  if (f) f.close();
+  Serial.printf("[cal] end (%lu records)\n", (unsigned long)n);
 }
 
 // ---- frame statistics (printed over serial once per second while rendering) ----
@@ -738,7 +877,7 @@ void loop() {
 
     if (hw.pmuOk) {
       pmu.getIrqStatus();
-      if (pmu.isPekeyShortPressIrq()) screenSet(!screenOn, "power key");
+      if (pmu.isPekeyShortPressIrq()) { calStop("power key"); screenSet(!screenOn, "power key"); }
       pmu.clearIrqStatus();
     }
     uiTimerCheck();
@@ -778,6 +917,7 @@ void loop() {
     pmuRead();
     stepsUpdate();
     battLogTick();
+    calTick();
     statsPrint();
     if (net.rtcNeedsWrite) { rtcWriteFromSystem(); net.rtcNeedsWrite = false; }
     uiTick();
@@ -787,6 +927,7 @@ void loop() {
   while (Serial.available()) {
     const int c = Serial.read();
     if (c == 'B') { battLogDump(); continue; }
+    if (c == 'K') { calDump(); continue; }   // calibration records as CSV
     if (c == 'P') { imuDebug(); continue; }   // battery log, leaves the screen alone
     if (c == 'W') { walkDump(); continue; }
     if (c == 'N') { nightOff = !nightOff; Serial.printf("[night] mode %s until reset\n", nightOff ? "OFF" : "on"); continue; }
@@ -835,22 +976,22 @@ void loop() {
   if (screenOn && uiChargeActive() != chargeLit) {
     chargeLit = uiChargeActive();
     dimmed = false;
-    dispBrightness(chargeLit ? CHARGE_BRIGHTNESS : cfg.brightness);
+    dispBrightness(chargeLit ? CHARGE_BRIGHTNESS : faceBrightness());
   }
 
   const int32_t idleMs = (int32_t)(millis() - lastInteraction);
   uint32_t timeoutMs = cfg.screenTimeoutS * 1000UL;
   if (wokeByRaise && lastInteraction == raiseWokeAt && !onCharger) timeoutMs = RAISE_TIMEOUT_MS;   // untouched raise wake
-  if (screenOn && !keepAwake && idleMs > (int32_t)timeoutMs) {
+  if (screenOn && !awakeLocked() && idleMs > (int32_t)timeoutMs) {
     if (!onCharger) screenSet(false, "timeout");
     else if (!uiChargeActive()) uiChargeView(true);
   }
-  if (screenOn && !keepAwake && !uiChargeActive() && !dimmed && idleMs > DIM_AFTER_MS && cfg.screenTimeoutS * 1000UL > DIM_AFTER_MS + 2000) {
+  if (screenOn && !awakeLocked() && !uiChargeActive() && !dimmed && idleMs > DIM_AFTER_MS && cfg.screenTimeoutS * 1000UL > DIM_AFTER_MS + 2000) {
     dimmed = true;   // nobody is touching it: dimmer panel (the CPU clock is handled by cpuFast below)
     dispBrightness(max<int>(12, cfg.brightness / 3));
   } else if (screenOn && dimmed && idleMs < DIM_AFTER_MS) {
     dimmed = false;
-    dispBrightness(cfg.brightness);
+    dispBrightness(faceBrightness());
   }
 
   const uint32_t lvT0 = micros();
@@ -868,7 +1009,7 @@ void loop() {
   const uint32_t dT0 = micros();
   touchSleepSet(!screenOn && !hw.usb && nightQuiet());
   if (!screenOn) {
-    if (!hw.usb && !keepAwake && !netNeedsAwake()) lightNap();
+    if (!hw.usb && !awakeLocked() && !netNeedsAwake()) lightNap();
     else delay(30);
   }
   else if (idle > 1) delay(min<uint32_t>(idle, 30));   // LVGL's next timer bounds it (refresh period 16 ms)

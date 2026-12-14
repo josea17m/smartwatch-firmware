@@ -76,10 +76,33 @@ LVGL redraws each dirty rectangle separately (fixed cost each) and falls back to
 once more than 32 are pending (`LV_INV_BUF_SIZE`), which is what happened with one object per dot.
 Animations on the screen object itself are dropped by `lv_screen_load`, so they are owned by the ring.
 
+## Battery percentage and Battery test
+
+**Measured curve (2026-12-14).** A full Battery test on this cell (charged to cutoff, screen on at brightness 140)
+ran 8.2 h, i.e. ~39 mA average with the screen on if the cell holds its rated 320 mAh. The AXP2101 gauge read far
+low mid-range (26 % when 51 % was left, 16 % at 39 %), so the percentage now comes from the measured voltage
+table (`battPctFromMv` in `src/main.cpp`, mV averaged over ~20 readings). While charging, 170 mV is subtracted
+for the charger's lift (an estimate; discharging is the measured part). Raw data: `logs/2026-12-14-cal-raw.txt`.
+
+**Smoothed percentage.** The AXP2101 gauge (`hw.battPercentRaw`) lags while charging and jumps to 100 when the
+charger terminates, so the UI shows `hw.battPercent`, rate-limited per mode (`battSmooth()` in `src/main.cpp`):
+discharging only goes down, 1 % per 30 s (it rises only if the gauge stays >= 5 % above for 2 min, e.g. a wrong
+seed); charging (tri/pre/CC/CV from `getChargerStatus()`) only goes up, 1 % per 20 s; charger done ramps to 100 at
+1 % per 10 s. Seeded from the gauge at boot; plugging/unplugging keeps the shown value.
+
+**Battery test** (to record a real discharge curve): fully charge, unplug, Settings > Battery test. It keeps the
+screen on at brightness 140 on the normal face (no dimming or timeout), Wi-Fi sync as usual, and appends one 9-byte
+record a minute (`sec` since start, `mv`, `raw` gauge %, `shown` %, `flags` bit0 charging / bit1 screen on) to
+`/cal.bin` on LittleFS (the 3.4 MB `spiffs` partition; NVS is untouched), so it survives the watch dying. A new test
+clears the old file; max 48 h. Touching the face does not end it. It ends with the power key (also turns the screen
+off), tapping the row again, or plugging in USB. After recharging, read it with `K` (works any time, also on the next
+boot; a reset never resumes a test).
+
 ## Serial debug commands
 
 `B` battery log (per minute: mV, %, % of time asleep, USB, screen, wakes, Wi-Fi attempts, screen-ons; the
-last 12 h, lost on reset: read it before flashing; the boot line prints the reset reason), `P` IMU state
+last 48 h, 2880 samples in PSRAM, lost on reset: read it before flashing; the boot line prints the reset reason),
+`K` battery-test records from flash as CSV (`[cal] sec,mv,raw,shown,flags`, header line `[cal] records=N`), `P` IMU state
 (acceleration, step counter, CTRL registers, INT2), `D` raw screenshot, `f g u` face / apps /
 Control Center, `w S s t p c l i m` open apps, `A` switch analog/modular face, `C` charging screen, `y` force a sync.
 The log also prints `[nav]` (every swipe and crown press), `[raise]`, `[screen]` and `[touch]` lines.

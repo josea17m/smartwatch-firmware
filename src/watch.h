@@ -21,7 +21,8 @@ void cfgSave();
 // ---- Hardware (main.cpp) ----
 struct HwState {
   bool battPresent = false, charging = false, usb = false;
-  int battPercent = 0, battMv = 0, chipTemp = 0;
+  int battPercent = 0, battMv = 0, chipTemp = 0;   // battPercent: smoothed, shown in the UI
+  int battPercentRaw = 0;                          // AXP2101 gauge as read
   uint32_t steps = 0;           // today, from the IMU's step counter
   uint16_t stepsHour[24] = {};  // steps per hour today
   bool imuOk = false, pmuOk = false, rtcOk = false, touchOk = false;
@@ -33,6 +34,13 @@ void hwKeepAwake(bool on);         // flashlight, setup portal...
 void hwPoke();                     // user interaction: reset sleep timer
 void hwWakeScreen();
 bool clockNow(struct tm &out);     // local time; false if clock never set
+
+// Battery calibration test (main.cpp): screen pinned on at brightness 140, one flash record a minute.
+enum CalStart { CAL_OK, CAL_ON_USB, CAL_NO_BATT, CAL_FS_ERROR };
+CalStart calStart();                // refuses on USB
+void calStop(const char *why);
+bool calActive();
+uint32_t calRecords();              // records written by the running test
 
 // ---- Network (net.cpp) ----
 struct NetState {

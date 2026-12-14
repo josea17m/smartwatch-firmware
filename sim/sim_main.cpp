@@ -25,6 +25,10 @@ void cfgSave() {}
 void hwSetBrightness(uint8_t) {}
 void hwKeepAwake(bool) {}
 void hwPoke() {}
+CalStart calStart() { return CAL_OK; }
+void calStop(const char *) {}
+bool calActive() { return false; }
+uint32_t calRecords() { return 0; }
 void hwWakeScreen() {}
 bool clockNow(struct tm &out) { time_t t = time(nullptr); localtime_r(&t, &out); return true; }
 void dispBrightness(uint8_t) {}
