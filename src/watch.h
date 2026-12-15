@@ -3,7 +3,7 @@
 #include <lvgl.h>
 #include <time.h>
 
-#define FW_VERSION "0.3.0"
+#define FW_VERSION "0.4.0"
 
 // ---- Persistent settings (NVS) ----
 struct Settings {
@@ -13,6 +13,7 @@ struct Settings {
   uint16_t stepGoal = 8000;
   uint8_t accent = 0;
   uint8_t face = 0;   // 0 = analog, 1 = modular
+  bool bluetooth = true;   // BLE: iPhone notifications, time, app link
 };
 extern Settings cfg;
 void cfgLoad();
@@ -33,6 +34,7 @@ void hwSetBrightness(uint8_t v);   // applies immediately (does not save)
 void hwKeepAwake(bool on);         // flashlight, setup portal...
 void hwPoke();                     // user interaction: reset sleep timer
 void hwWakeScreen();
+void hwKickLoop();                 // any task: end the main loop's sleep now (BLE data arrived)
 bool clockNow(struct tm &out);     // local time; false if clock never set
 
 // Battery calibration test (main.cpp): screen pinned on at brightness 140, one flash record a minute.
@@ -42,17 +44,14 @@ void calStop(const char *why);
 bool calActive();
 uint32_t calRecords();              // records written by the running test
 
-// ---- Network (net.cpp) ----
+// ---- Weather and clock state (net.cpp) ----
+// There is no Wi-Fi: everything here is filled by ble.cpp from the iPhone (WatchLink app weather packet,
+// CTS time). net.cpp only owns the struct and remembers the UTC offset across reboots.
 struct NetState {
-  volatile bool portalActive = false;
-  volatile bool syncing = false;
   volatile bool weatherOk = false;
   volatile bool rtcNeedsWrite = false;
-  char apPass[12] = "";
-  char ssid[33] = "";
-  char city[48] = "";
-  char status[48] = "Wi-Fi not set up";
-  // Weather, all in °F / mph (Open-Meteo converts)
+  char city[25] = "";                     // "place" of the weather packet (max 24 chars)
+  // Weather, all in °F / mph
   float temp = 0, tmax = 0, tmin = 0, feels = 0, wind = 0, uv = 0;
   int wcode = -1, humidity = 0, rainPct = 0;
   bool isDay = true;
@@ -61,19 +60,14 @@ struct NetState {
   int nHours = 0;
   struct Day { int8_t wday; int16_t hi, lo; int8_t code; uint8_t rain; } days[5];
   int nDays = 0;
-  uint32_t updatedAt = 0;                 // millis() of the last good weather fetch
+  uint32_t updatedAt = 0;                 // millis() when the last weather packet arrived (0 = never)
   int32_t utcOffset = 0;
 };
 extern NetState net;
-void netBegin();
-void netRequestSync();
-void netStartPortal();
-void netStopPortal();
-bool netNeedsAwake();   // net task busy or a sync is due: don't light-sleep
-uint32_t netSyncAttempts();
-void netForget();
+void netBegin();                          // loads the saved UTC offset
+void netSetUtcOffset(int32_t seconds);    // from BLE time / weather: remembers it across reboots
 const char *weatherText(int code);
-bool netBusy();       // true while connecting / syncing (UI shows a spinner, no status text)
+void fmtAgo(char *b, size_t n, uint32_t sinceMs);   // "just now" / "5 min ago" / "2 h ago"
 
 // ---- UI (ui.cpp) ----
 void uiBegin();
@@ -86,3 +80,5 @@ bool uiCombStep();   // true while a screen transition is being drawn
 lv_color_t accentColor();
 void uiChargeView(bool on);   // charging screen in place of the face
 bool uiChargeActive();
+uint32_t uiNotifMinTimeoutMs();   // screen timeout floor while a notification card is open (reading), else 0
+void uiFoundWatch();          // "Found!" card: the iPhone app asked where the watch is (findWatch command)

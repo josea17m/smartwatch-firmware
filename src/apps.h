@@ -15,10 +15,23 @@ lv_obj_t *appTimer();
 lv_obj_t *appCalculator();
 lv_obj_t *appWeather();
 lv_obj_t *appFlashlight();
-lv_obj_t *appWifi();
 lv_obj_t *appSettings();
 lv_obj_t *appMotion();
 lv_obj_t *appSteps();
+lv_obj_t *appNotifications();   // = the Notification Center (notif.cpp)
+
+// Notifications (notif.cpp). The store and ANCS live in ble.cpp (ble.h).
+lv_obj_t *notifCenterScreen();      // list of grouped notification cards; a new screen each call, deleted when left
+void uiOpenNotifCenter();           // swipe down on the face (ui.cpp)
+void notifTick();                   // once a second from uiTick
+bool uiNotifOverlayOpen();          // a detail card is showing
+void uiNotifBack();                 // close it with a slide (crown)
+void notifDebugCmd(char c);         // serial / simulator hooks
+// Full-screen objects on lv_layer_top() slide in/out with the DMA transition path (ui.cpp)
+void uiOverlayIn(lv_obj_t *root, int dx, int dy);
+void uiOverlayOut(lv_obj_t *root, int dx, int dy);
+lv_obj_t *appMusic();
+lv_obj_t *appCalendar();
 
 // Drawing helpers shared by the face, the app grid and the apps (apps.cpp)
 enum WxKind { WX_CLEAR, WX_PARTLY, WX_CLOUDY, WX_FOG, WX_RAIN, WX_SNOW, WX_STORM };

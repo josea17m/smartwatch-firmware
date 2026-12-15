@@ -15,7 +15,7 @@ target_compile_definitions(lvgl PUBLIC LV_CONF_INCLUDE_SIMPLE)
 target_link_libraries(lvgl PUBLIC SDL2::SDL2)
 
 file(GLOB FONTS ${FW}/src/fonts/*.c)
-add_executable(watch_sim sim_main.cpp ${FW}/src/ui.cpp ${FW}/src/apps.cpp ${FONTS})
+add_executable(watch_sim sim_main.cpp ${FW}/src/ui.cpp ${FW}/src/apps.cpp ${FW}/src/notif.cpp ${FONTS})
 target_include_directories(watch_sim PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shim ${FW}/src)
 target_compile_definitions(watch_sim PRIVATE WATCH_SIM)
 target_link_libraries(watch_sim PRIVATE lvgl)

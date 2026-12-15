@@ -35,7 +35,7 @@ static void cmd1(uint8_t c, uint8_t v) { cmd(c, &v, 1); }
 
 static bool IRAM_ATTR colorDone(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_t *, void *) {
   dispFlushUs += micros() - flushStart;
-  dmaDone++;
+  dmaDone = dmaDone + 1;
   lv_display_flush_ready(disp);
   return false;
 }
@@ -52,7 +52,7 @@ static void flushCb(lv_display_t *d, const lv_area_t *a, uint8_t *px) {
   cmd(0x2A, col, 4);   // waits for the previous colour transfer before sending
   cmd(0x2B, row, 4);
   flushStart = micros();
-  dmaSent++;
+  dmaSent = dmaSent + 1;
   esp_lcd_panel_io_tx_color(io, (0x32u << 24) | (0x2Cu << 8), px, w * h * 2);
 }
 
@@ -89,7 +89,7 @@ void dispSlide(const uint16_t *oldImg, const uint16_t *newImg, int dx, int dy, i
       }
     }
     setWindow(0, y0, W - 1, y0 + n - 1);       // waits for the previous band's transfer
-    dmaSent++;
+    dmaSent = dmaSent + 1;
     esp_lcd_panel_io_tx_color(io, (0x32u << 24) | (0x2Cu << 8), bufs[k], W * n * 2);
   }
 }
@@ -113,7 +113,7 @@ void dispSprites(const DispSprite *s, int n) {
         memcpy(dst + (y - y0) * W + xa, p.px + (y - p.y) * p.stride + (xa - p.x), (xb - xa) * 2);
     }
     setWindow(0, y0, W - 1, y1 - 1);
-    dmaSent++;
+    dmaSent = dmaSent + 1;
     esp_lcd_panel_io_tx_color(io, (0x32u << 24) | (0x2Cu << 8), bufs[k], W * nl * 2);
   }
 }
@@ -128,9 +128,10 @@ static void rounderCb(lv_event_t *e) {   // CO5300 needs even-aligned areas
 }
 
 lv_display_t *dispBegin(uint8_t brightness) {
-  // Biggest double buffer that fits in internal RAM while leaving room for Wi-Fi/TLS (~90 KB).
+  // Biggest double buffer that fits in internal RAM while keeping ~90 KB free for the BLE controller and other
+  // internal allocations (BLE up: ~108 KB internal still free with the NimBLE host in PSRAM, 2026-12-14).
   size_t freeInt = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-  int bufLines = 48;   // 48 lines: frees ~60 KB of internal RAM for Wi-Fi/TLS at no measurable fps cost
+  int bufLines = 48;   // 48 lines: frees ~60 KB of internal RAM at no measurable fps cost
   while (bufLines > 24 && (size_t)DISP_W * bufLines * 2 * 2 + 90 * 1024 > heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)) bufLines -= 8;
   const size_t bufBytes = DISP_W * bufLines * 2;
   Serial.printf("[disp] internal free %u (largest %u) -> %d lines\n",

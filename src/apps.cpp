@@ -1,5 +1,6 @@
 // Built-in apps. State that must survive leaving the app (stopwatch, timer) is global.
 #include "apps.h"
+#include "ble.h"
 
 // Visual language (matches the faces): pure black, one colour per app, big thin numbers (Inter),
 // round buttons with no borders, dark "pill" rows.
@@ -471,7 +472,8 @@ static void scrollPage(lv_obj_t *s, int padTop) {   // vertical list, swipe righ
 static const char *WDAY[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
 static lv_obj_t *wxScr, *wxFoot;
 static uint32_t wxShownAt = 0;
-static bool wxShownOk = false, wxShownBusy = false;
+static bool wxShownOk = false, wxShownLinked = false;
+static uint32_t wxShownAgoMin = 0;
 
 static void skyColors(uint32_t &top, uint32_t &bottom) {
   if (!net.weatherOk) { top = 0x2C2C2E; bottom = 0x000000; return; }
@@ -484,25 +486,28 @@ static void skyColors(uint32_t &top, uint32_t &bottom) {
   }
 }
 
-static void wxUpdate(lv_event_t *) { netRequestSync(); }
+static void wxUpdate(lv_event_t *) { bleAskPhone(NEED_WEATHER); }
 
+// Footer: where the data came from and how old it is, plus a refresh button while the iPhone app is linked.
 static void wxBuildFoot() {
   lv_obj_clean(wxFoot);
-  wxShownBusy = netBusy();
-  if (wxShownBusy) {
-    lv_obj_t *sp = lv_spinner_create(wxFoot);
-    lv_obj_set_size(sp, 40, 40);
-    lv_obj_center(sp);
-    lv_obj_set_style_arc_width(sp, 4, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(sp, 4, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(sp, lv_color_white(), LV_PART_INDICATOR);
-    lv_obj_set_style_arc_opa(sp, LV_OPA_20, LV_PART_MAIN);
-  } else {
-    lv_obj_t *b = uiButton(wxFoot, LV_SYMBOL_REFRESH "  Update", lv_color_white(), lv_color_white(), 180, 52, wxUpdate, nullptr);
+  wxShownLinked = bleAppLinked();
+  wxShownAgoMin = net.weatherOk ? (millis() - net.updatedAt) / 60000 : 0;
+  if (net.weatherOk) {
+    char a[24], b[48];
+    fmtAgo(a, sizeof a, millis() - net.updatedAt);
+    snprintf(b, sizeof b, "From iPhone, %s", a);
+    lv_obj_t *l = uiLabel(wxFoot, &lv_font_montserrat_14, lv_color_white(), b);
+    lv_obj_set_style_text_opa(l, LV_OPA_70, 0);
+  }
+  if (wxShownLinked) {
+    lv_obj_t *b = uiButton(wxFoot, LV_SYMBOL_REFRESH "  Refresh", lv_color_white(), lv_color_white(), 180, 52, wxUpdate, nullptr);
     lv_obj_set_style_bg_opa(b, LV_OPA_20, 0);
     lv_obj_set_style_bg_opa(b, LV_OPA_40, LV_STATE_PRESSED);
     lv_obj_set_style_text_font(lv_obj_get_child(b, 0), &lv_font_montserrat_16, 0);
-    lv_obj_center(b);
+  } else if (net.weatherOk) {
+    lv_obj_t *l = uiLabel(wxFoot, &lv_font_montserrat_12, lv_color_white(), bleConnected() ? "Open WatchLink to refresh" : "iPhone not connected");
+    lv_obj_set_style_text_opa(l, LV_OPA_50, 0);
   }
 }
 
@@ -525,7 +530,8 @@ static void wxBuild() {
     wxIcon(wxScr, 3, true, 96);
     uiLabel(wxScr, &inter_thin_80, lv_color_white(), "--");
     lv_obj_t *m = uiLabel(wxScr, &lv_font_montserrat_16, lv_color_white(),
-                          !net.ssid[0] ? "Set up Wi-Fi in Settings\nto get the weather" : "No weather yet");
+                          !cfg.bluetooth ? "Bluetooth is off" : !bleConnected() ? "iPhone not connected\nPair the watch in Settings > Bluetooth"
+                                                                                : "Open WatchLink on your iPhone\nto get the weather");
     lv_obj_set_style_text_align(m, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_opa(m, LV_OPA_70, 0);
   } else {
@@ -608,13 +614,16 @@ static void wxBuild() {
       }
     }
   }
-  wxFoot = plainBox(wxScr, 200, 64);
+  wxFoot = plainBox(wxScr, 300, LV_SIZE_CONTENT);
+  lv_obj_set_flex_flow(wxFoot, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(wxFoot, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_row(wxFoot, 8, 0);
   wxBuildFoot();
 }
 
 static void wxTimer(lv_timer_t *) {
   if (net.updatedAt != wxShownAt || net.weatherOk != wxShownOk) wxBuild();
-  else if (netBusy() != wxShownBusy) wxBuildFoot();
+  else if (bleAppLinked() != wxShownLinked || (net.weatherOk && (millis() - net.updatedAt) / 60000 != wxShownAgoMin)) wxBuildFoot();
 }
 
 static void wxDeleted(lv_event_t *) { wxScr = nullptr; }
@@ -622,6 +631,7 @@ static void wxDeleted(lv_event_t *) { wxScr = nullptr; }
 lv_obj_t *appWeather() {
   wxScr = uiScreen();
   scrollPage(wxScr, 40);
+  bleAskPhoneIfStale(NEED_WEATHER);   // data older than 15 min (or none): ask the iPhone app for a fresh packet
   lv_obj_add_event_cb(wxScr, wxDeleted, LV_EVENT_DELETE, nullptr);
   wxBuild();
   screenTimer(wxScr, wxTimer, 500);
@@ -749,83 +759,212 @@ lv_obj_t *appFlashlight() {
   return s;
 }
 
-// ================= Wi-Fi =================
-static lv_obj_t *wfScr;
-static bool wfShowingPortal = false;
-static char wfLastStatus[48] = "";
-static void wfBuild();
-static void wfSetup(lv_event_t *) { netStartPortal(); }
-static void wfCancel(lv_event_t *) { netStopPortal(); }
-static void wfSync(lv_event_t *) { netRequestSync(); }
-static void wfForget(lv_event_t *) { netForget(); wfBuild(); }
+// ================= Notifications =================
+// The app grid entry opens the same Notification Center as the swipe down on the face (notif.cpp).
+lv_obj_t *appNotifications() { return notifCenterScreen(); }
 
-// Only things the user can act on: progress and errors. No "Synced at" timestamps.
-static const char *wfStatusText() {
-  if (net.portalActive) return "";
-  if (netBusy()) return "Updating...";
-  if (!net.ssid[0]) return "Not connected";
-  if (strstr(net.status, "failed") || strstr(net.status, "no weather")) return net.status;
-  return "Connects hourly to update";
+// ================= Music (Apple Media Service) =================
+// What the iPhone is playing (Music, Spotify, a podcast, a video...), with transport and volume buttons. All of it
+// comes from ble.cpp over AMS; the watch needs no app on the phone. Text is filtered to the Inter notification fonts there (same as notifications).
+static const lv_color_t PINK = lv_color_hex(0xFA2D48);
+static lv_obj_t *muScr, *muBarFill, *muPos, *muLeft, *muPlayBtn, *muVolLbl, *muBar;
+static bool muShownShow = false;
+static uint32_t muShownSig = 0;
+static int muShownEmpty = -1;
+static bool muShownPlaying = false;
+
+static uint32_t muSignature(const MusicState &m) {   // changes when the text or the length changes: rebuild then
+  uint32_t h = m.durationS * 2654435761u;
+  for (const char *p : {m.player, m.title, m.artist}) for (; *p; p++) h = h * 31 + (uint8_t)*p;
+  return h;
+}
+static void fmtMmSs(char *b, size_t n, int sec) {
+  if (sec < 0) sec = 0;
+  if (sec >= 3600) snprintf(b, n, "%d:%02d:%02d", sec / 3600, sec / 60 % 60, sec % 60);
+  else snprintf(b, n, "%d:%02d", sec / 60, sec % 60);
+}
+static void muCmd(lv_event_t *e) { musicCommand((MusicCmd)(uintptr_t)lv_event_get_user_data(e)); }
+static lv_obj_t *muBtn(const char *sym, lv_color_t fg, int d, MusicCmd cmd, int x, int y, const lv_font_t *f) {
+  lv_obj_t *b = uiButton(muScr, sym, DARK, fg, d, d, muCmd, (void *)(uintptr_t)cmd);
+  lv_obj_set_style_bg_color(b, lv_color_hex(0x48484A), LV_STATE_PRESSED);
+  lv_obj_set_style_text_font(lv_obj_get_child(b, 0), f, 0);
+  lv_obj_align(b, LV_ALIGN_CENTER, x, y);
+  return b;
+}
+static const char *muEmptyText(int &why) {
+  why = !cfg.bluetooth ? 0 : !bleConnected() ? 1 : !musicState().linked ? 2 : 3;
+  static const char *T[] = {"Bluetooth is off", "iPhone not connected", "Music control starts a moment\nafter the iPhone connects", "Play something on your iPhone"};
+  return T[why];
 }
 
-static void wfBuild() {
-  lv_obj_clean(wfScr);
-  wfShowingPortal = net.portalActive;
-  strlcpy(wfLastStatus, wfStatusText(), sizeof wfLastStatus);
-  if (net.portalActive) {
-    lv_obj_t *t = uiLabel(wfScr, &lv_font_montserrat_14, GREY, "Scan with your phone camera");
-    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 42);
-    char qr[80];
-    snprintf(qr, sizeof qr, "WIFI:T:WPA;S:Watch-Setup;P:%s;;", net.apPass);
-    lv_obj_t *q = lv_qrcode_create(wfScr);
-    lv_qrcode_set_size(q, 190);
-    lv_qrcode_set_dark_color(q, lv_color_black());
-    lv_qrcode_set_light_color(q, lv_color_white());
-    lv_qrcode_update(q, qr, strlen(qr));
-    lv_obj_set_style_border_color(q, lv_color_white(), 0);
-    lv_obj_set_style_border_width(q, 8, 0);
-    lv_obj_align(q, LV_ALIGN_CENTER, 0, -30);
-    char info[96];
-    snprintf(info, sizeof info, "Watch-Setup  /  %s\nthen open 192.168.4.1", net.apPass);
-    lv_obj_t *i = uiLabel(wfScr, &lv_font_montserrat_14, lv_color_white(), info);
-    lv_obj_set_style_text_align(i, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(i, LV_ALIGN_CENTER, 0, 100);
-    lv_obj_t *c = uiButton(wfScr, "Cancel", DARK, lv_color_white(), 130, 48, wfCancel, nullptr);
-    lv_obj_align(c, LV_ALIGN_BOTTOM_MID, 0, -30);
+static void muBuild() {
+  lv_obj_clean(muScr);
+  const MusicState &m = musicState();
+  muShownShow = m.linked && m.known;
+  muShownSig = muSignature(m);
+  muShownPlaying = m.playing;
+  muShownEmpty = -1;
+  if (!muShownShow) {
+    lv_obj_t *ic = uiLabel(muScr, &lv_font_montserrat_28, PINK, LV_SYMBOL_AUDIO);
+    lv_obj_align(ic, LV_ALIGN_CENTER, 0, -70);
+    lv_obj_t *t = uiLabel(muScr, &lv_font_montserrat_20, lv_color_white(), muEmptyText(muShownEmpty));
+    lv_obj_set_style_text_align(t, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_width(t, 330);
+    lv_obj_align(t, LV_ALIGN_CENTER, 0, -10);
     return;
   }
-  title(wfScr, "Wi-Fi", lv_color_hex(0x30D158));
-  lv_obj_t *n = uiLabel(wfScr, &lv_font_montserrat_28, lv_color_white(), net.ssid[0] ? net.ssid : "Not set up");
-  lv_obj_set_style_text_letter_space(n, 0, 0);
-  lv_obj_set_width(n, 320);
-  lv_obj_set_style_text_align(n, LV_TEXT_ALIGN_CENTER, 0);
-  lv_label_set_long_mode(n, LV_LABEL_LONG_DOT);
-  lv_obj_align(n, LV_ALIGN_CENTER, 0, -95);
-  lv_obj_t *st = uiLabel(wfScr, &lv_font_montserrat_16, GREY, wfStatusText());
-  lv_obj_align(st, LV_ALIGN_CENTER, 0, -58);
-  lv_obj_t *b1 = uiButton(wfScr, net.ssid[0] ? "Change network" : "Set up Wi-Fi", dim(GREEN), GREEN, 300, 60, wfSetup, nullptr);
-  lv_obj_align(b1, LV_ALIGN_CENTER, 0, 5);
-  if (net.ssid[0]) {
-    lv_obj_t *b2 = uiButton(wfScr, LV_SYMBOL_REFRESH "  Sync now", PILL, lv_color_white(), 300, 60, wfSync, nullptr);
-    lv_obj_align(b2, LV_ALIGN_CENTER, 0, 72);
-    lv_obj_t *b3 = uiButton(wfScr, "Forget", PILL, RED, 160, 50, wfForget, nullptr);
-    lv_obj_align(b3, LV_ALIGN_CENTER, 0, 135);
+  lv_obj_t *pl = uiLabel(muScr, &lv_font_montserrat_16, PINK, m.player[0] ? m.player : "Now Playing");
+  lv_label_set_long_mode(pl, LV_LABEL_LONG_DOT);
+  lv_obj_set_width(pl, 220);
+  lv_obj_set_style_text_align(pl, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_align(pl, LV_ALIGN_TOP_MID, 0, 46);
+  lv_obj_t *t = uiLabel(muScr, &lv_font_montserrat_26, lv_color_white(), m.title[0] ? m.title : "Not playing");
+  lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
+  lv_obj_set_size(t, 340, 64);
+  lv_obj_set_style_text_align(t, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_align(t, LV_ALIGN_CENTER, 0, -112);
+  lv_obj_t *ar = uiLabel(muScr, &lv_font_montserrat_20, GREY, m.artist);
+  lv_label_set_long_mode(ar, LV_LABEL_LONG_DOT);
+  lv_obj_set_width(ar, 320);
+  lv_obj_set_style_text_align(ar, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_align(ar, LV_ALIGN_CENTER, 0, -58);
+
+  muBar = blob(muScr, 0, 0, 300, 6, DARK);
+  lv_obj_align(muBar, LV_ALIGN_CENTER, 0, -14);
+  muBarFill = blob(muBar, 0, 0, 0, 6, PINK);
+  muPos = uiLabel(muScr, &lv_font_montserrat_12, GREY, "");
+  lv_obj_align(muPos, LV_ALIGN_CENTER, -118, 6);
+  muLeft = uiLabel(muScr, &lv_font_montserrat_12, GREY, "");
+  lv_obj_align(muLeft, LV_ALIGN_CENTER, 118, 6);
+  if (!m.durationS) { lv_obj_add_flag(muBar, LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(muPos, LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(muLeft, LV_OBJ_FLAG_HIDDEN); }
+
+  muBtn(LV_SYMBOL_PREV, lv_color_white(), 76, MC_PREV, -94, 64, &lv_font_montserrat_20);
+  muPlayBtn = muBtn(m.playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY, PINK, 92, MC_TOGGLE, 0, 64, &lv_font_montserrat_28);
+  muBtn(LV_SYMBOL_NEXT, lv_color_white(), 76, MC_NEXT, 94, 64, &lv_font_montserrat_20);
+  muBtn(LV_SYMBOL_MINUS, lv_color_white(), 56, MC_VOL_DOWN, -90, 158, &lv_font_montserrat_16);
+  muVolLbl = uiLabel(muScr, &lv_font_montserrat_16, GREY, "");
+  lv_obj_align(muVolLbl, LV_ALIGN_CENTER, 0, 158);
+  muBtn(LV_SYMBOL_PLUS, lv_color_white(), 56, MC_VOL_UP, 90, 158, &lv_font_montserrat_16);
+}
+
+static void muTick(lv_timer_t *) {
+  const MusicState &m = musicState();
+  int why = -1;
+  if (!(m.linked && m.known)) muEmptyText(why);
+  if (((m.linked && m.known) != muShownShow) || muSignature(m) != muShownSig || (!muShownShow && why != muShownEmpty)) { muBuild(); }
+  if (!muShownShow) return;
+  if (m.playing != muShownPlaying) {
+    muShownPlaying = m.playing;
+    lv_label_set_text(lv_obj_get_child(muPlayBtn, 0), m.playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+  }
+  if (m.durationS) {
+    const float el = musicElapsed();
+    lv_obj_set_width(muBarFill, (int)(300 * min(1.0f, el / m.durationS)));
+    char a[16], b[16];
+    fmtMmSs(a, sizeof a, (int)el);
+    fmtMmSs(b + 1, sizeof b - 1, (int)m.durationS - (int)el);
+    b[0] = '-';
+    lv_label_set_text(muPos, a);
+    lv_label_set_text(muLeft, b);
+  }
+  if (m.volume >= 0) lv_label_set_text_fmt(muVolLbl, LV_SYMBOL_VOLUME_MID " %d%%", m.volume);
+  else lv_label_set_text(muVolLbl, LV_SYMBOL_VOLUME_MID);
+}
+static void muDeleted(lv_event_t *) { muScr = nullptr; }
+
+lv_obj_t *appMusic() {
+  muScr = uiScreen();
+  lv_obj_add_event_cb(muScr, muDeleted, LV_EVENT_DELETE, nullptr);
+  muBuild();
+  muTick(nullptr);
+  screenTimer(muScr, muTick, 500);
+  return muScr;
+}
+
+// ================= Calendar =================
+// Today's and tomorrow's events sent by the WatchLink app (characteristic 08), refreshed by "need" events.
+static lv_obj_t *caScr;
+static uint32_t caShownUpd = 0;
+static int caShownN = -1, caShownWhy = -1;
+
+static int64_t caLocalDay(uint32_t utc) { return ((int64_t)utc + net.utcOffset) / 86400; }
+static int caLocalMin(uint32_t utc) { return (int)((((int64_t)utc + net.utcOffset) % 86400 + 86400) % 86400 / 60); }
+
+static void caBuild() {
+  lv_obj_clean(caScr);
+  caShownUpd = calUpdatedAt();
+  caShownN = calCount();
+  caShownWhy = !cfg.bluetooth ? 0 : !bleConnected() ? 1 : 2;
+  uiLabel(caScr, &lv_font_montserrat_16, GREY, "Calendar");
+  if (!calKnown() || caShownN == 0) {
+    lv_obj_t *l = uiLabel(caScr, &lv_font_montserrat_20, lv_color_white(), calKnown() ? "No more events" : "Open WatchLink on your iPhone");
+    lv_obj_set_width(l, 320);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_pad_top(l, 56, 0);
+    lv_obj_t *h = uiLabel(caScr, &lv_font_montserrat_14, GREY,
+                          calKnown() ? "today or tomorrow" : caShownWhy == 0 ? "Bluetooth is off" : caShownWhy == 1 ? "iPhone not connected" : "to see your events");
+    lv_obj_set_style_text_align(h, LV_TEXT_ALIGN_CENTER, 0);
+    return;
+  }
+  const time_t nowT = time(nullptr);
+  const int64_t today = caLocalDay((uint32_t)nowT);
+  int lastDay = -1;
+  for (int i = 0; i < caShownN; i++) {
+    const CalEvent *e = calAt(i);
+    if (!e) break;
+    const int day = (int)constrain(caLocalDay(e->start) - today, 0, 1);   // an all-day event that began yesterday still counts as today
+    if (day != lastDay) {
+      lastDay = day;
+      lv_obj_t *hd = uiLabel(caScr, &lv_font_montserrat_12, GREY, day == 0 ? "TODAY" : "TOMORROW");
+      lv_obj_set_style_pad_top(hd, i ? 8 : 4, 0);
+    }
+    lv_obj_t *r = lv_obj_create(caScr);
+    lv_obj_remove_style_all(r);
+    lv_obj_set_size(r, 330, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_color(r, PILL, 0);
+    lv_obj_set_style_bg_opa(r, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(r, 24, 0);
+    lv_obj_set_style_pad_all(r, 14, 0);
+    lv_obj_set_style_pad_row(r, 3, 0);
+    lv_obj_set_flex_flow(r, LV_FLEX_FLOW_COLUMN);
+    lv_obj_add_flag(r, (lv_obj_flag_t)(LV_OBJ_FLAG_GESTURE_BUBBLE | LV_OBJ_FLAG_SCROLL_CHAIN));
+    lv_obj_remove_flag(r, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
+    char tm[48], a[12], b[12];
+    const bool now = nowT >= (time_t)e->start && nowT < (time_t)e->end;
+    if (e->allDay) snprintf(tm, sizeof tm, "All day");
+    else {
+      fmtClock(a, sizeof a, caLocalMin(e->start));
+      fmtClock(b, sizeof b, caLocalMin(e->end));
+      snprintf(tm, sizeof tm, "%s - %s", a, b);
+    }
+    if (now && !e->allDay) strlcat(tm, "   Now", sizeof tm);
+    uiLabel(r, &lv_font_montserrat_14, now ? GREEN : RED, tm);
+    lv_obj_t *t = uiLabel(r, &lv_font_montserrat_20, lv_color_white(), e->title[0] ? e->title : "(no title)");
+    lv_obj_set_width(t, 302);
+    lv_label_set_long_mode(t, LV_LABEL_LONG_WRAP);
+    if (e->loc[0]) {
+      char lc[40];
+      snprintf(lc, sizeof lc, LV_SYMBOL_GPS " %s", e->loc);
+      lv_obj_t *l = uiLabel(r, &lv_font_montserrat_14, GREY, lc);
+      lv_obj_set_width(l, 302);
+      lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    }
   }
 }
-
-static void wfTimer(lv_timer_t *) {
-  if (net.portalActive != wfShowingPortal || strcmp(wfLastStatus, wfStatusText())) wfBuild();
-  hwKeepAwake(net.portalActive);
+static void caTimer(lv_timer_t *) {
+  const int why = !cfg.bluetooth ? 0 : !bleConnected() ? 1 : 2;
+  if (calUpdatedAt() != caShownUpd || calCount() != caShownN || (!calKnown() && why != caShownWhy)) caBuild();
 }
+static void caDeleted(lv_event_t *) { caScr = nullptr; }
 
-static void wfDeleted(lv_event_t *) { wfScr = nullptr; hwKeepAwake(false); }
-
-lv_obj_t *appWifi() {
-  wfScr = uiScreen();
-  lv_obj_add_event_cb(wfScr, wfDeleted, LV_EVENT_DELETE, nullptr);
-  wfBuild();
-  screenTimer(wfScr, wfTimer, 400);
-  return wfScr;
+lv_obj_t *appCalendar() {
+  caScr = uiScreen();
+  scrollPage(caScr, 48);
+  lv_obj_add_event_cb(caScr, caDeleted, LV_EVENT_DELETE, nullptr);
+  bleAskPhoneIfStale(NEED_CALENDAR);
+  caBuild();
+  screenTimer(caScr, caTimer, 1000);
+  return caScr;
 }
 
 // ================= Settings =================
@@ -834,7 +973,9 @@ static const uint16_t TIMEOUTS[] = {10, 15, 30, 60};
 static const uint8_t LEVELS[] = {64, 128, 191, 255};   // 25/50/75/100 %
 
 struct StRow { lv_obj_t *value; };
-static StRow stBright, stTimeoutRow, stGoalRow, stCalRow;
+static StRow stBright, stTimeoutRow, stGoalRow, stCalRow, stBtRow;
+static const char *stBtMsg = nullptr;
+static uint32_t stBtMsgUntil = 0;
 static const char *stCalMsg = nullptr;   // short refusal text shown in the Battery test row
 static uint32_t stCalMsgUntil = 0;
 
@@ -844,6 +985,8 @@ static void stShow() {
   char b[16];
   fmtThousands(b, sizeof b, cfg.stepGoal);
   lv_label_set_text(stGoalRow.value, b);
+  if (stBtMsg && millis() < stBtMsgUntil) lv_label_set_text(stBtRow.value, stBtMsg);
+  else lv_label_set_text(stBtRow.value, !cfg.bluetooth ? "Off" : bleBondCount() ? "Paired" : "None");
   if (calActive()) lv_label_set_text_fmt(stCalRow.value, "On %lu min", (unsigned long)calRecords());
   else if (stCalMsg && millis() < stCalMsgUntil) lv_label_set_text(stCalRow.value, stCalMsg);
   else lv_label_set_text(stCalRow.value, "Off");
@@ -885,7 +1028,18 @@ static void st24h(lv_event_t *e) {
   cfg.h24 = lv_obj_has_state((lv_obj_t *)lv_event_get_target(e), LV_STATE_CHECKED);
   cfgSave();
 }
-static void stWifi(lv_event_t *) { uiOpenApp(appWifi()); }
+static void stBt(lv_event_t *e) {
+  cfg.bluetooth = lv_obj_has_state((lv_obj_t *)lv_event_get_target(e), LV_STATE_CHECKED);
+  cfgSave();
+  bleSetEnabled(cfg.bluetooth);
+  stShow();
+}
+static void stBtForget(lv_event_t *) {
+  bleForget();
+  stBtMsg = "Forgotten";
+  stBtMsgUntil = millis() + 3000;
+  stShow();
+}
 
 static lv_obj_t *pill(lv_obj_t *p, const char *name, lv_event_cb_t cb, lv_obj_t **valueOut, const char *value = "") {
   lv_obj_t *r = lv_button_create(p);
@@ -931,10 +1085,16 @@ lv_obj_t *appSettings() {
   if (cfg.h24) lv_obj_add_state(sw, LV_STATE_CHECKED);
   lv_obj_add_event_cb(sw, st24h, LV_EVENT_VALUE_CHANGED, nullptr);
   pill(s, "Battery test", stCal, &stCalRow.value);
-  lv_obj_t *wv;
-  pill(s, "Wi-Fi", stWifi, &wv, net.ssid[0] ? net.ssid : "Off");
-  lv_label_set_long_mode(wv, LV_LABEL_LONG_DOT);
-  lv_obj_set_style_max_width(wv, 150, 0);
+  lv_obj_t *br = pill(s, "Bluetooth", nullptr, nullptr);
+  lv_obj_remove_flag(br, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_t *bsw = lv_switch_create(br);
+  lv_obj_set_size(bsw, 58, 34);
+  lv_obj_align(bsw, LV_ALIGN_RIGHT_MID, 0, 0);
+  lv_obj_set_style_bg_color(bsw, DARK, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(bsw, GREEN, LV_PART_INDICATOR | LV_STATE_CHECKED);
+  if (cfg.bluetooth) lv_obj_add_state(bsw, LV_STATE_CHECKED);
+  lv_obj_add_event_cb(bsw, stBt, LV_EVENT_VALUE_CHANGED, nullptr);
+  pill(s, "Forget iPhone", stBtForget, &stBtRow.value);
   stShow();
   screenTimer(s, stTimer, 1000);
 

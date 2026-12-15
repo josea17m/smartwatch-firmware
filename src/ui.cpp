@@ -4,6 +4,7 @@
 // app --swipe right--> apps; crown from anywhere --> face.
 #include "watch.h"
 #include "apps.h"
+#include "ble.h"
 LV_FONT_DECLARE(inter_light_48);
 
 static const uint32_t ACCENTS[] = {0xFF9F0A, 0xFF453A, 0x30D158, 0x0A84FF, 0xBF5AF2, 0xFFD60A, 0x64D2FF};
@@ -37,6 +38,7 @@ lv_obj_t *uiButton(lv_obj_t *p, const char *txt, lv_color_t bg, lv_color_t fg, i
 }
 
 static void gestureCb(lv_event_t *);
+void uiOpenNotifCenter();
 
 lv_obj_t *uiScreen() {
   lv_obj_t *s = lv_obj_create(NULL);
@@ -96,9 +98,15 @@ static const uint16_t *snapOf(lv_obj_t *obj, lv_draw_buf_t *scratch, bool &ok) {
 
 static void transFinish() {
   tr.active = false;
-  lv_screen_load(tr.target);
+  if (tr.target) lv_screen_load(tr.target);
+  else lv_obj_invalidate(lv_screen_active());   // overlay slide: the screen under it stays loaded
+#ifdef WATCH_SIM
+  if (tr.deleteOld) lv_obj_delete_async(tr.deleteOld);   // no slide here: we may be inside an event of that very screen
+#else
   if (tr.deleteOld) lv_obj_delete(tr.deleteOld);
+#endif
   tr.target = tr.deleteOld = nullptr;
+  lv_obj_invalidate(lv_layer_top());
 }
 
 // Called from loop() instead of lv_timer_handler() while a transition runs.
@@ -144,9 +152,53 @@ static void go(lv_obj_t *s, int dx, int dy, View v) {
   tr.active = true;                        // target is loaded when the slide ends
 }
 
-void uiOpenApp(lv_obj_t *s) { go(s, 1, 0, V_APP); }
+// Full-screen cards that live on lv_layer_top() (notification detail) slide with the same DMA snapshot path.
+// In: `root` is already built and visible; it slides in from (dx,dy). Out: it slides away, the screen under it
+// comes back from (dx,dy) and `root` is deleted when the slide ends. Without snapshots (simulator): instant.
+void uiOverlayIn(lv_obj_t *root, int dx, int dy) {
+  if (tr.active) transFinish();
+  if (!snapA) return;
+  lv_obj_update_layout(root);
+  bool ok = true;
+  const uint32_t t0 = micros();
+  tr.a = dispShadow() ? dispShadow() : snapOf(lv_screen_active(), snapA, ok);
+  tr.b = snapOf(root, snapB, ok);
+  uiLastSnapUs = micros() - t0;
+  if (!ok) return;
+  tr.target = tr.deleteOld = nullptr;
+  tr.dx = dx; tr.dy = dy;
+  tr.start = millis();
+  tr.frames = 0;
+  tr.active = true;
+}
+void uiOverlayOut(lv_obj_t *root, int dx, int dy) {
+  if (tr.active) transFinish();
+  bool ok = snapA != nullptr;
+  if (ok) {
+    const uint32_t t0 = micros();
+    tr.a = dispShadow() ? dispShadow() : snapOf(root, snapA, ok);   // the card, as it is on the panel now
+    lv_obj_add_flag(root, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_update_layout(lv_screen_active());
+    tr.b = snapOf(lv_screen_active(), snapB, ok);
+    uiLastSnapUs = micros() - t0;
+  }
+  if (!ok) { lv_obj_delete_async(root); return; }
+  tr.target = nullptr;
+  tr.deleteOld = root;
+  tr.dx = dx; tr.dy = dy;
+  tr.start = millis();
+  tr.frames = 0;
+  tr.active = true;
+}
+
+static bool appFromFace = false;   // the Notification Center was opened from the face (swipe down): back goes to the face
+void uiOpenApp(lv_obj_t *s) { appFromFace = false; go(s, 1, 0, V_APP); }
 void uiBackToGrid() { go(scrGrid, -1, 0, V_GRID); }
-void uiBackToFace() { go(scrFace, view == V_CC ? 0 : -1, view == V_CC ? -1 : 0, V_FACE); }
+void uiBackToFace() {
+  const bool fromNc = view == V_APP && appFromFace;
+  go(scrFace, view == V_CC ? 0 : fromNc ? 0 : -1, view == V_CC ? -1 : fromNc ? 1 : 0, V_FACE);
+}
+void uiOpenNotifCenter() { go(notifCenterScreen(), 0, -1, V_APP); appFromFace = true; }   // slides down from the top
 
 static void gestureCb(lv_event_t *) {
   lv_dir_t d = lv_indev_get_gesture_dir(lv_indev_active());
@@ -154,7 +206,8 @@ static void gestureCb(lv_event_t *) {
     Serial.printf("[nav] gesture %s at %d,%d (view %d)\n", d == LV_DIR_LEFT ? "left" : d == LV_DIR_RIGHT ? "right" : d == LV_DIR_TOP ? "up" : "down", (int)p.x, (int)p.y, (int)view); }
   switch (view) {
     case V_FACE:
-      if (d == LV_DIR_TOP) go(scrCC, 0, 1, V_CC);
+      if (d == LV_DIR_TOP) go(scrCC, 0, 1, V_CC);                 // swipe up: Control Center
+      else if (d == LV_DIR_BOTTOM) uiOpenNotifCenter();           // swipe down: Notification Center
       else if (d == LV_DIR_LEFT) go(scrGrid, 1, 0, V_GRID);
       break;
     case V_CC:
@@ -164,7 +217,7 @@ static void gestureCb(lv_event_t *) {
       if (d == LV_DIR_RIGHT) go(scrFace, -1, 0, V_FACE);
       break;
     case V_APP:
-      if (d == LV_DIR_RIGHT) uiBackToGrid();
+      if (d == LV_DIR_RIGHT) { if (appFromFace) uiBackToFace(); else uiBackToGrid(); }
       break;
     case V_CHARGE:   // touches here only bring back the normal face (main.cpp)
       break;
@@ -172,6 +225,7 @@ static void gestureCb(lv_event_t *) {
 }
 
 void uiCrown() {
+  if (uiNotifOverlayOpen()) { uiNotifBack(); return; }   // the crown closes a notification card, nothing more
   if (view == V_FACE) go(scrGrid, 1, 0, V_GRID);
   else uiBackToFace();
 }
@@ -439,8 +493,28 @@ static void faceLongPress(lv_event_t *) {
 }
 
 void updateFaceFwd();
+static lv_obj_t *unreadDot = nullptr;   // red dot at the top centre of the face while notifications are unread
+static void updateUnreadDot() {
+  const bool want = notifUnread() > 0;
+  if (want != !lv_obj_has_flag(unreadDot, LV_OBJ_FLAG_HIDDEN)) {
+    if (want) lv_obj_remove_flag(unreadDot, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(unreadDot, LV_OBJ_FLAG_HIDDEN);
+  }
+}
+static void buildUnreadDot() {   // last child of the face screen: above both faces
+  unreadDot = lv_obj_create(scrFace);
+  lv_obj_remove_style_all(unreadDot);
+  lv_obj_set_size(unreadDot, 12, 12);
+  lv_obj_set_style_radius(unreadDot, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_color(unreadDot, lv_color_hex(0xFF453A), 0);
+  lv_obj_set_style_bg_opa(unreadDot, LV_OPA_COVER, 0);
+  lv_obj_remove_flag(unreadDot, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+  lv_obj_align(unreadDot, LV_ALIGN_TOP_MID, 0, 26);
+  lv_obj_add_flag(unreadDot, LV_OBJ_FLAG_HIDDEN);
+}
+
 static void updateFace() {
   struct tm t;
+  updateUnreadDot();
   if (cfg.face == 0) {
     clockNow(t);
     updateAnalog(t);
@@ -467,7 +541,7 @@ static void updateFace() {
     setText(wxHLLbl, b);
   } else {
     setText(wxTempLbl, "--");
-    setText(wxDescLbl, net.ssid[0] ? "Updating weather" : "Set up Wi-Fi");
+    setText(wxDescLbl, "Open WatchLink");
     setText(wxHLLbl, "for the weather");
   }
   const int code = net.weatherOk ? net.wcode : 3;
@@ -513,15 +587,45 @@ static void artSteps(lv_obj_t *b, int sz) {
   lv_obj_set_style_arc_color(a, lv_color_hex(0x9BE22D), LV_PART_INDICATOR);
 }
 
+static void artCalendar(lv_obj_t *b, int sz) {   // white page with a red header band and two grey lines
+  const int w = sz * 56 / 100, h = sz * 58 / 100;
+  lv_obj_t *pg = lv_obj_create(b);
+  lv_obj_remove_style_all(pg);
+  lv_obj_set_size(pg, w, h);
+  lv_obj_center(pg);
+  lv_obj_set_style_bg_opa(pg, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_color(pg, lv_color_hex(0xF2F2F7), 0);
+  lv_obj_set_style_radius(pg, max(2, sz / 12), 0);
+  lv_obj_set_style_clip_corner(pg, true, 0);
+  lv_obj_remove_flag(pg, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+  lv_obj_t *band = lv_obj_create(pg);
+  lv_obj_remove_style_all(band);
+  lv_obj_set_size(band, w, h * 32 / 100);
+  lv_obj_set_style_bg_opa(band, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_color(band, lv_color_hex(0xFF453A), 0);
+  lv_obj_set_pos(band, 0, 0);
+  for (int i = 0; i < 2; i++) {
+    lv_obj_t *ln = lv_obj_create(pg);
+    lv_obj_remove_style_all(ln);
+    lv_obj_set_size(ln, w * (i ? 45 : 70) / 100, max(2, sz / 18));
+    lv_obj_set_style_bg_opa(ln, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(ln, lv_color_hex(0x8E8E93), 0);
+    lv_obj_set_style_radius(ln, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_pos(ln, w * 15 / 100, h * (52 + i * 20) / 100);
+  }
+}
+
 struct AppDef { const char *name; const char *icon; uint32_t color; lv_obj_t *(*build)(); void (*art)(lv_obj_t *, int); };
 static const AppDef APPS[] = {
     {"Steps", "", 0x1C1C1E, appSteps, artSteps},
     {"Weather", "", 0x1E78E6, appWeather, artWeather},
+    {"Notifications", LV_SYMBOL_ENVELOPE, 0xFF453A, appNotifications, nullptr},
+    {"Music", LV_SYMBOL_AUDIO, 0xFA2D48, appMusic, nullptr},
+    {"Calendar", "", 0xF2F2F7, appCalendar, artCalendar},
     {"Timer", LV_SYMBOL_BELL, 0xFF9F0A, appTimer, nullptr},
     {"Stopwatch", LV_SYMBOL_PLAY, 0xFF9F0A, appStopwatch, nullptr},
     {"Calculator", "+-", 0x636366, appCalculator, nullptr},
     {"Flashlight", LV_SYMBOL_EYE_OPEN, 0xF2F2F7, appFlashlight, nullptr},
-    {"Wi-Fi", LV_SYMBOL_WIFI, 0x30D158, appWifi, nullptr},
     {"Settings", LV_SYMBOL_SETTINGS, 0x8E8E93, appSettings, nullptr},
 };
 
@@ -719,9 +823,9 @@ static void buildGrid() {
   renderSprites();
   scrGrid = uiScreen();
   lv_obj_remove_flag(scrGrid, LV_OBJ_FLAG_SCROLLABLE);
-  const int rows[] = {3, 2, 3};
+  const int rows[] = {3, 2, 3, 2};   // 10 apps: the last row is reached by dragging the comb up
   int i = 0;
-  for (int r = 0; r < 3; r++) {
+  for (int r = 0; r < 4; r++) {
     for (int c = 0; c < rows[r] && i < N_APPS; c++, i++) {
       combX[i] = 233 + (int)((c - (rows[r] - 1) / 2.0f) * STEP_X);
       combY[i] = 233 + (r - 1) * STEP_Y;
@@ -743,8 +847,9 @@ static void buildGrid() {
 
 // ---------- Control Center ----------
 // Round toggles like a watch: tinted when on. No status text: the sync button spins while busy.
-static lv_obj_t *ccBatt, *ccSlider, *ccWifiBtn, *ccSyncBtn;
-static bool ccShownBusy = false, ccShownWifi = false;
+static lv_obj_t *ccBatt, *ccSlider, *ccFindBtn, *ccSyncBtn;
+static uint32_t ccFindUntil = 0, ccFindFailUntil = 0, ccSyncUntil = 0;   // millis() until the button feedback ends
+static int ccShownKey = -1;
 
 static void ccBrightness(lv_event_t *e) {
   cfg.brightness = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
@@ -753,8 +858,12 @@ static void ccBrightness(lv_event_t *e) {
 }
 
 static void ccFlash(lv_event_t *) { uiOpenApp(appFlashlight()); }
-static void ccWifi(lv_event_t *) { uiOpenApp(appWifi()); }
-static void ccSync(lv_event_t *) { netRequestSync(); }
+// Find iPhone: the WatchLink app gets {"ev":"findPhone"} and rings / notifies. Blue = app linked, orange = sent.
+static void ccFind(lv_event_t *) {
+  if (bleFindPhone()) ccFindUntil = millis() + 2500; else ccFindFailUntil = millis() + 1500;
+  ccShownKey = -1;
+}
+static void ccSync(lv_event_t *) { bleAskPhone(NEED_WEATHER | NEED_CALENDAR); ccSyncUntil = millis() + 2000; ccShownKey = -1; }
 static void ccSettings(lv_event_t *) { uiOpenApp(appSettings()); }
 
 static lv_obj_t *ccToggle(const char *sym, int x, int y, lv_event_cb_t cb) {
@@ -765,11 +874,14 @@ static lv_obj_t *ccToggle(const char *sym, int x, int y, lv_event_cb_t cb) {
   return b;
 }
 
+static int ccKey() {
+  const uint32_t now = millis();
+  return (bleAppLinked() ? 1 : 0) | (ccFindUntil > now ? 2 : 0) | (ccFindFailUntil > now ? 4 : 0) | (ccSyncUntil > now ? 8 : 0);
+}
 static void ccPaint() {
-  ccShownBusy = netBusy();
-  ccShownWifi = net.ssid[0] != 0;
-  lv_obj_set_style_bg_color(ccWifiBtn, ccShownWifi ? lv_color_hex(0x0A84FF) : lv_color_hex(0x2C2C2E), 0);
-  lv_obj_set_style_bg_color(ccSyncBtn, ccShownBusy ? lv_color_hex(0x30D158) : lv_color_hex(0x2C2C2E), 0);
+  ccShownKey = ccKey();
+  lv_obj_set_style_bg_color(ccFindBtn, (ccShownKey & 4) ? lv_color_hex(0xFF453A) : (ccShownKey & 2) ? lv_color_hex(0xFF9F0A) : (ccShownKey & 1) ? lv_color_hex(0x0A84FF) : lv_color_hex(0x2C2C2E), 0);
+  lv_obj_set_style_bg_color(ccSyncBtn, (ccShownKey & 8) ? lv_color_hex(0x30D158) : lv_color_hex(0x2C2C2E), 0);
 }
 
 static void buildCC() {
@@ -779,7 +891,7 @@ static void buildCC() {
   lv_obj_align(ccBatt, LV_ALIGN_TOP_MID, 0, 62);
 
   ccToggle(LV_SYMBOL_EYE_OPEN, -100, -54, ccFlash);
-  ccWifiBtn = ccToggle(LV_SYMBOL_WIFI, 0, -54, ccWifi);
+  ccFindBtn = ccToggle(LV_SYMBOL_VOLUME_MAX, 0, -54, ccFind);
   ccSyncBtn = ccToggle(LV_SYMBOL_REFRESH, 100, -54, ccSync);
   ccToggle(LV_SYMBOL_SETTINGS, 0, 46, ccSettings);
 
@@ -802,10 +914,11 @@ static void buildCC() {
 
 static void updateCC() {
   char b[32];
-  if (hw.battPresent) snprintf(b, sizeof b, "%s %d%%", hw.charging ? LV_SYMBOL_CHARGE : LV_SYMBOL_BATTERY_FULL, hw.battPercent);
-  else snprintf(b, sizeof b, LV_SYMBOL_USB "  Plugged in");
+  const char *bt = bleConnected() ? "  " LV_SYMBOL_BLUETOOTH : "";   // iPhone connected
+  if (hw.battPresent) snprintf(b, sizeof b, "%s %d%%%s", hw.charging ? LV_SYMBOL_CHARGE : LV_SYMBOL_BATTERY_FULL, hw.battPercent, bt);
+  else snprintf(b, sizeof b, LV_SYMBOL_USB "  Plugged in%s", bt);
   setText(ccBatt, b);
-  if (netBusy() != ccShownBusy || (net.ssid[0] != 0) != ccShownWifi) ccPaint();
+  if (ccKey() != ccShownKey) ccPaint();
 }
 
 // ---------- Charging screen ----------
@@ -1030,8 +1143,10 @@ void uiChargeView(bool on) {
 // ---------- entry points ----------
 void uiBegin() {
   transInit();
+  lv_obj_remove_flag(lv_layer_top(), LV_OBJ_FLAG_SCROLLABLE);   // cards on the top layer must never scroll it
   buildFace();
   buildAnalog();
+  buildUnreadDot();
   lv_obj_add_event_cb(scrFace, faceLongPress, LV_EVENT_LONG_PRESSED, NULL);
   applyFaceStyle();
   buildGrid();
@@ -1048,16 +1163,17 @@ void uiDebugCmd(char c) {
     case 'g': go(scrGrid, view == V_APP ? -1 : 1, 0, V_GRID); break;
     case 'u': go(scrCC, 0, 1, V_CC); break;
     case 'm': uiOpenApp(appMotion()); break;
-    case 'S': uiOpenApp(appSteps()); break;
+    case 'T': uiOpenApp(appSteps()); break;   // (serial 'S' is the Bluetooth status, see main.cpp)
     case 'A': faceLongPress(nullptr); break;   // switch analog / modular face
     case 'C': uiChargeView(view != V_CHARGE); break;   // charging screen preview
     case 'c': uiOpenApp(appCalculator()); break;
     case 's': uiOpenApp(appSettings()); break;
-    case 'y': netRequestSync(); break;   // force a Wi-Fi sync
+    case 'y': uiOpenApp(appCalendar()); break;
     case 'w': uiOpenApp(appWeather()); break;
     case 'k': uiOpenApp(appCalculator()); break;
     case 'l': uiOpenApp(appFlashlight()); break;
-    case 'i': uiOpenApp(appWifi()); break;
+    case 'i': uiOpenApp(appMusic()); break;
+    case 'F': uiFoundWatch(); break;
     case 'D': {   // screenshot: raw panel-order RGB565 of the shadow framebuffer
       const uint16_t *fb = dispShadow();
       if (!fb) break;
@@ -1074,10 +1190,60 @@ void uiDebugCmd(char c) {
     case 'V': combFrames = 0; combStartMs = millis(); combVel = -1.2f; combCoast = true; combT = millis(); break;
     case 'r': lv_obj_invalidate(lv_screen_active()); break;   // full redraw benchmark
     case 'b': { lv_obj_t *b = uiScreen(); lv_screen_load(b); view = V_APP; break; }   // blank screen
+    case 'U': uiOpenNotifCenter(); break;   // Notification Center (more notification hooks: notifDebugCmd)
+    default: notifDebugCmd(c); break;
   }
 }
 
+// ---------- Find my watch ----------
+// {"cmd":"findWatch"} from the iPhone app: wakes the screen, full brightness, big blinking "Found!" card for up to
+// 30 s or until it is tapped. The board has an ES8311 codec + NS4150B amplifier but the codec is kept powered down
+// (audioPowerDown in main.cpp) and a beep could not be verified without hearing it, so this is screen only.
+static lv_obj_t *foundCard = nullptr;
+static lv_timer_t *foundTimer = nullptr;
+static uint32_t foundStart = 0;
+static bool foundInv = false;
+
+static void foundDismiss() {
+  if (foundTimer) { lv_timer_delete(foundTimer); foundTimer = nullptr; }
+  if (foundCard) { lv_obj_delete_async(foundCard); foundCard = nullptr; hwKeepAwake(false); hwSetBrightness(cfg.brightness); }
+}
+static void foundTapCb(lv_event_t *) { foundDismiss(); }
+static void foundBlink(lv_timer_t *) {
+  if (!foundCard) return;
+  if (millis() - foundStart > 30000) { foundDismiss(); return; }
+  foundInv = !foundInv;
+  lv_obj_set_style_bg_color(foundCard, foundInv ? lv_color_white() : lv_color_black(), 0);
+  lv_obj_set_style_text_color(lv_obj_get_child(foundCard, 0), foundInv ? lv_color_black() : lv_color_hex(0x30D158), 0);
+  lv_obj_set_style_text_color(lv_obj_get_child(foundCard, 1), foundInv ? lv_color_hex(0x3A3A3C) : lv_color_hex(0xAEAEB2), 0);
+}
+void uiFoundWatch() {
+  foundStart = millis();
+  if (foundCard) return;
+  lv_obj_t *r = lv_obj_create(lv_layer_top());
+  lv_obj_remove_style_all(r);
+  lv_obj_set_size(r, 466, 466);
+  lv_obj_set_style_bg_color(r, lv_color_black(), 0);
+  lv_obj_set_style_bg_opa(r, LV_OPA_COVER, 0);
+  lv_obj_remove_flag(r, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(r, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(r, foundTapCb, LV_EVENT_CLICKED, nullptr);
+  lv_obj_add_event_cb(r, foundTapCb, LV_EVENT_GESTURE, nullptr);
+  lv_obj_t *t = uiLabel(r, &lv_font_montserrat_36, lv_color_hex(0x30D158), "Found!");
+  lv_obj_align(t, LV_ALIGN_CENTER, 0, -20);
+  lv_obj_t *h = uiLabel(r, &lv_font_montserrat_16, lv_color_hex(0xAEAEB2), "Your watch is here\nTap to dismiss");
+  lv_obj_set_style_text_align(h, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_align(h, LV_ALIGN_CENTER, 0, 40);
+  foundCard = r;
+  foundInv = false;
+  foundTimer = lv_timer_create(foundBlink, 450, nullptr);
+  hwKeepAwake(true);
+  hwSetBrightness(255);
+}
+
 void uiTick() {
+  notifTick();
+  if (foundCard && !hwScreenOn()) foundDismiss();
   if (view == V_FACE) updateFace();
   else if (view == V_CC) updateCC();
   else if (view == V_CHARGE) updateCharge();

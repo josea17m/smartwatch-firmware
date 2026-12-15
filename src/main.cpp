@@ -7,9 +7,13 @@
 #include <LittleFS.h>
 #include <sys/time.h>
 #include <esp_sleep.h>
+#include <esp_pm.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <driver/gpio.h>
 #include "disp.h"
 #include "steps.h"
+#include "ble.h"
 #define XPOWERS_CHIP_AXP2101
 #include <XPowersLib.h>
 #include "SensorPCF85063.hpp"
@@ -38,7 +42,7 @@ static bool keepAwake = false;
 static bool calRunning = false;
 #define CAL_BRIGHTNESS 140
 static inline uint8_t faceBrightness() { return calRunning ? CAL_BRIGHTNESS : cfg.brightness; }
-static inline bool awakeLocked() { return keepAwake || calRunning; }   // hwKeepAwake() callers (Wi-Fi portal...) must not release the test
+static inline bool awakeLocked() { return keepAwake || calRunning; }   // hwKeepAwake() callers (flashlight, find-my-watch...) must not release the test
 static uint32_t lastInteraction = 0;
 static bool swallowTouch = false;
 static volatile bool chargeExitReq = false;   // a touch on the charging screen: back to the face
@@ -60,6 +64,7 @@ void cfgLoad() {
   const uint8_t ver = p.getUChar("cfgv", 1);
   cfg.accent = p.getUChar("acc", 0);
   cfg.face = p.getUChar("face", 0);
+  cfg.bluetooth = p.getBool("bt", true);
   p.end();
   if (ver < 2) cfg.h24 = false;                   // v0.3: the user asked for 12-hour time
   if (ver < 3 && cfg.brightness == 200) cfg.brightness = 140;   // v3: new default 140 (200 was the old default; custom values stay)
@@ -74,6 +79,7 @@ void cfgSave() {
   p.putBool("h24", cfg.h24);
   p.putUChar("acc", cfg.accent);
   p.putUChar("face", cfg.face);
+  p.putBool("bt", cfg.bluetooth);
   p.putUShort("goal", cfg.stepGoal);
   p.putUChar("cfgv", 3);
   p.end();
@@ -141,7 +147,7 @@ static void i2cInit() {
 }
 
 // ---------- clock ----------
-// RTC holds UTC once synced over Wi-Fi; local time = UTC + net.utcOffset.
+// RTC holds UTC once set from the iPhone (BLE); local time = UTC + net.utcOffset.
 static int monthFromBuild(const char *m) {
   const char *names = "JanFebMarAprMayJunJulAugSepOctNovDec";
   return (strstr(names, m) - names) / 3 + 1;
@@ -299,9 +305,27 @@ static void pmuRead() {
   const xpowers_chg_status_t st = pmu.getChargerStatus();
   const bool done = hw.usb && st == XPOWERS_AXP2101_CHG_DONE_STATE;
   const bool charging = hw.charging || (hw.usb && st <= XPOWERS_AXP2101_CHG_CV_STATE);
-  // Voltage readings jump by tens of mV with load spikes: average over ~20 readings (one a second while awake).
+  // Load correction: the table was measured at the screen-on load (~39 mA), so every reading is moved to that load:
+  // V39 = V + (I - 39 mA) * R. I comes from the state (no current ADC on the AXP2101): screen on ~39 mA (the 8.2 h
+  // test), screen off ~6 mA (2026-12-13 log). R ~0.5 ohm from that log: the screen turning on dropped the cell
+  // ~16-22 mV for ~33 mA more. So a screen-off reading counts ~16 mV lower than it reads.
+  // Rest: after the screen turns on/off the cell voltage relaxes for tens of seconds; those readings are skipped
+  // (BATT_SETTLE_MS) and the average then follows slowly. Voltage readings also jump with load spikes: the
+  // average spans ~20 readings (one a second while awake).
+  #define BATT_LOAD_ON_MA 39
+  #define BATT_LOAD_OFF_MA 6
+  #define BATT_R_MOHM 500
+  #define BATT_SETTLE_MS 30000
   static float mvAvg = 0;
-  if (hw.battPresent && hw.battMv > 2500) mvAvg = mvAvg > 0 ? mvAvg + (hw.battMv - mvAvg) * 0.05f : hw.battMv;
+  static bool lastScreen = screenOn;
+  static uint32_t settleUntil = 0;
+  if (screenOn != lastScreen) { lastScreen = screenOn; settleUntil = millis() + BATT_SETTLE_MS; }
+  const int loadMa = screenOn ? BATT_LOAD_ON_MA : BATT_LOAD_OFF_MA;
+  const float mvLoaded = hw.battMv + (float)(loadMa - BATT_LOAD_ON_MA) * BATT_R_MOHM / 1000.0f;
+  if (hw.battPresent && hw.battMv > 2500) {
+    if (mvAvg <= 0) mvAvg = mvLoaded;   // first reading: seed even if not settled
+    else if (charging || (int32_t)(millis() - settleUntil) >= 0) mvAvg += (mvLoaded - mvAvg) * 0.05f;
+  }
   const int mvEff = (int)mvAvg - (charging && !done ? BATT_CHG_OFFSET_MV : 0);
   battSmooth(hw.battPresent, hw.battPresent && mvAvg > 0 ? battPctFromMv(mvEff) : 0, charging, done);
 }
@@ -524,15 +548,72 @@ void hwSetBrightness(uint8_t v) { if (screenOn) { dimmed = false; dispBrightness
 void hwKeepAwake(bool on) { keepAwake = on; hwPoke(); }
 void hwPoke() { lastInteraction = millis(); }
 
+// ---------- power management (esp_pm: DFS + automatic light sleep) ----------
+// The Arduino libs are built with CONFIG_PM_ENABLE + tickless idle (platformio.ini custom_sdkconfig), and
+// esp_pm_configure() lets the idle task put the CPU into light sleep whenever no PM lock is held. That is the only
+// way a BLE connection survives: the controller schedules its connection events and the IDF wakes the chip for them
+// (a manual esp_light_sleep_start() would lose the link timing). Locks we hold:
+//   pmNoLs  (NO_LIGHT_SLEEP)   screen on, charger/USB (the USB serial would drop), flashlight/battery test
+//   pmApb   (APB_FREQ_MAX)     screen on: CPU never below 80 MHz (LVGL, SPI DMA, I2C clocks)
+//   pmCpu   (CPU_FREQ_MAX)     240 MHz only while a finger is down, an animation runs or the charging comet draws
+// Screen off with nothing held: CPU 40 MHz, light sleep between BLE events / IMU / touch wake-ups. If the build has
+// no PM (esp_pm_configure fails) the old manual path is used: setCpuFrequencyMhz + lightNap() while BLE is off.
+static bool pmOn = false;
+static esp_pm_lock_handle_t pmCpu = nullptr, pmApb = nullptr, pmNoLs = nullptr;
+static bool pmCpuHeld = false, pmApbHeld = false, pmNoLsHeld = false;
+static TaskHandle_t loopTaskH = nullptr;
+static volatile uint32_t lsUsTotal = 0, lsCount = 0;   // real time spent in automatic light sleep (exit callback)
+// USB serial: its PHY clock comes from the PLL, which DFS switches off at 40 MHz, and light sleep drops the port. So
+// a cable (hw.usb) keeps both the awake and the apb lock. Serial 'L' lifts that for 20 s (screen off) to test sleeping
+// on the bench: the port disappears meanwhile and comes back when the test ends.
+static uint32_t lsTestUntil = 0;
+static bool usbHeld() { return hw.usb && (int32_t)(millis() - lsTestUntil) >= 0; }
+
+static void pmHold(esp_pm_lock_handle_t h, bool &held, bool want) {
+  if (!h || held == want) return;
+  if (want) esp_pm_lock_acquire(h); else esp_pm_lock_release(h);
+  held = want;
+}
+static esp_err_t IRAM_ATTR pmSleepExit(int64_t sleepUs, void *) {
+  lsUsTotal += (uint32_t)sleepUs;
+  lsCount = lsCount + 1;
+  return ESP_OK;
+}
+static void pmInit() {
+  esp_pm_config_t c = {};
+  c.max_freq_mhz = 240;
+  c.min_freq_mhz = 40;
+  c.light_sleep_enable = true;
+  const esp_err_t e = esp_pm_configure(&c);
+  if (e != ESP_OK) { Serial.printf("[pm] esp_pm_configure failed (%s): built without CONFIG_PM_ENABLE, manual light sleep\n", esp_err_to_name(e)); return; }
+  esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "cpu", &pmCpu);
+  esp_pm_lock_create(ESP_PM_APB_FREQ_MAX, 0, "apb", &pmApb);
+  esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "awake", &pmNoLs);
+  pmOn = pmCpu && pmApb && pmNoLs;
+  if (!pmOn) return;
+  pmHold(pmCpu, pmCpuHeld, true);    // boot state: screen on, fast (loop() drops it after CPU_HOLD_MS)
+  pmHold(pmApb, pmApbHeld, true);
+  pmHold(pmNoLs, pmNoLsHeld, true);
+#if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
+  esp_pm_sleep_cbs_register_config_t cb = {};
+  cb.exit_cb = pmSleepExit;
+  esp_pm_light_sleep_register_cbs(&cb);
+#endif
+  Serial.println("[pm] auto light sleep on: 240/40 MHz, locks cpu/apb/awake");
+}
+void hwKickLoop() { if (loopTaskH) xTaskNotifyGive(loopTaskH); }
+
 // CPU clock: 80 MHz whenever nothing moves (the SPI/I2C clocks come from the 80 MHz APB, so nothing else
 // changes), 240 MHz only while a finger is down, a transition/animation runs or the charging comets draw.
-// Always go through cpuFast() so the state stays consistent; it waits for the display DMA before switching.
+// Always go through cpuFast() so the state stays consistent. With PM it takes/releases the CPU_FREQ_MAX lock
+// (the PM switches the clock safely around SPI/I2C transfers); without PM it waits for the display DMA first.
 static bool cpuIsFast = true;       // the Arduino core boots at 240 MHz
 static uint32_t cpuBusyMs = 0;      // last time something moved
 static volatile bool touchDownNow = false;   // a finger is on the panel (set by touchRead)
 #define CPU_HOLD_MS 600             // hysteresis before dropping back to 80 MHz
 static void cpuFast(bool fast) {
   if (fast == cpuIsFast) return;
+  if (pmOn) { pmHold(pmCpu, pmCpuHeld, fast); cpuIsFast = fast; return; }
   dispWaitIdle();
   setCpuFrequencyMhz(fast ? 240 : 80);
   cpuIsFast = fast;
@@ -571,12 +652,14 @@ static void screenSet(bool on, const char *why) {
 
 // ---------- light sleep while the screen is off ----------
 // Between checks the CPU sits in light sleep. Wake sources: touch INT (low), BOOT button (low), the IMU
-// INT2 line changing level, and a timer: 1 s normally (power key + alarms), 100 ms while the IMU says the
-// watch is moving (to catch a raise quickly), 100 ms if the IMU interrupt is not available.
-// Never while on USB (the USB serial would drop) or while the net task has work.
+// INT2 line changing level, BLE data (hwKickLoop) and a timer: 1 s normally (power key + alarms), 100 ms while
+// the IMU says the watch is moving (to catch a raise quickly), 100 ms if the IMU interrupt is not available.
+// Never while on USB (the USB serial would drop).
+// pmNap() is the esp_pm path (BLE stays connected); lightNap() is the old manual esp_light_sleep_start() path, only
+// used when the build has no PM and BLE is off.
 static uint32_t napMsTotal = 0, napWakes = 0;
 static volatile uint32_t touchIntCount = 0;
-static void IRAM_ATTR touchIsr();
+static void touchIsr();
 // Night mode (23:00-07:00 by the watch clock): no raise to wake, no IMU wake-ups, 1 s naps. Turning over in
 // bed otherwise keeps the CPU in short naps and can light the panel. Touch, crown and power key still wake it.
 static bool nightOff = false;   // serial 'N': no night mode until the next reset (for tests at night)
@@ -585,6 +668,8 @@ static bool nightQuiet() {
   if (nightOff || !clockNow(t)) return false;
   return t.tm_hour >= 23 || t.tm_hour < 7;
 }
+bool hwNightQuiet() { return nightQuiet(); }
+bool hwScreenOn() { return screenOn; }
 // Night with the screen off: the touch controller sleeps instead of scanning the panel (it then cannot wake the
 // watch; crown and power key still do). The library's sleep() leaves INT and RST as open-drain outputs: INT goes
 // back to a pulled-up input and RST is driven high so it cannot float into a reset. Waking it is a reset pulse.
@@ -616,6 +701,35 @@ static uint32_t napPeriodMs() {
   if (millis() - lastMotionMs < 1500) return 100;
   return imuAnyMotion ? 1000 : 300;
 }
+// Level interrupts that also wake the chip from light sleep (Arduino ONLOW_WE / ONHIGH_WE). The ISR switches itself
+// off (a level interrupt would fire again at once) and unblocks the loop task, which parks in ulTaskNotifyTake().
+static void IRAM_ATTR wakeIsr(void *arg) {
+  gpio_intr_disable((gpio_num_t)(intptr_t)arg);
+  BaseType_t hp = pdFALSE;
+  if (loopTaskH) vTaskNotifyGiveFromISR(loopTaskH, &hp);
+  if (hp) portYIELD_FROM_ISR();
+}
+static void pmNap(uint32_t ms) {
+  dispWaitIdle();
+  const bool touchWake = hw.touchOk && !touchAsleep;
+  if (touchWake) { detachInterrupt(digitalPinToInterrupt(TOUCH_INT)); attachInterruptArg(TOUCH_INT, wakeIsr, (void *)TOUCH_INT, ONLOW_WE); }
+  attachInterruptArg(BTN_BOOT, wakeIsr, (void *)BTN_BOOT, ONLOW_WE);
+  const int imuLevel = digitalRead(IMU_INT2);
+  const bool imuWake = imuIntOk && !nightQuiet();
+  if (imuWake) attachInterruptArg(IMU_INT2, wakeIsr, (void *)IMU_INT2, imuLevel ? ONLOW_WE : ONHIGH_WE);   // wake on the opposite level
+  esp_sleep_enable_gpio_wakeup();
+  ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ms));   // the idle task light-sleeps here (no lock is held with the screen off)
+  detachInterrupt(digitalPinToInterrupt(BTN_BOOT));
+  if (imuWake) {
+    detachInterrupt(digitalPinToInterrupt(IMU_INT2));
+    if (digitalRead(IMU_INT2) != imuLevel) { lastMotionMs = millis(); imuReadEvents(); }
+  }
+  if (touchWake) {
+    detachInterrupt(digitalPinToInterrupt(TOUCH_INT));
+    attachInterrupt(digitalPinToInterrupt(TOUCH_INT), touchIsr, FALLING);
+    if (!digitalRead(TOUCH_INT)) touchIntCount = touchIntCount + 1;   // INT woke us and is still low: no falling edge will come, count it
+  }
+}
 static void lightNap() {
   dispWaitIdle();
   Serial.flush();
@@ -642,38 +756,41 @@ static void lightNap() {
   if (touchWake) {
     gpio_wakeup_disable((gpio_num_t)TOUCH_INT);
     attachInterrupt(digitalPinToInterrupt(TOUCH_INT), touchIsr, FALLING);
-    if (!digitalRead(TOUCH_INT)) touchIntCount++;   // INT woke us and is still low: no falling edge will come, count it
+    if (!digitalRead(TOUCH_INT)) touchIntCount = touchIntCount + 1;   // INT woke us and is still low: no falling edge will come, count it
   }
 }
 
 // Battery log: one sample a minute for the last 48 h (2880 samples, PSRAM), dumped with the serial command 'B'.
 // flags: bit0 touch asleep, bit1 night mode, bit2 IMU motion seen this minute.
-struct BattSample { uint16_t minute, mv; uint8_t pct, sleptPct; bool usb, screen; uint16_t wakes; uint8_t syncs, screenOns, flags; };
+struct BattSample { uint16_t minute, mv; uint8_t pct, sleptPct; bool usb, screen; uint16_t wakes; uint8_t bleConns, screenOns, flags; };
 #define BATT_LOG_N 2880   // 48 h at one sample a minute (~50 KB of PSRAM)
-static BattSample *battLog = nullptr;   // PSRAM: internal RAM is reserved for Wi-Fi/TLS
+static BattSample *battLog = nullptr;   // PSRAM: internal RAM is kept for BLE and DMA
 static uint16_t battLogN = 0, battLogHead = 0;
 static void battLogTick() {
-  static uint32_t lastMs = 0, lastNap = 0, lastWakes = 0, lastSyncs = 0, lastOns = 0, lastEvents = 0;
+  static uint32_t lastMs = 0, lastNap = 0, lastWakes = 0, lastConns = 0, lastOns = 0, lastEvents = 0;
   const uint32_t now = millis();
   if (!battLog) battLog = (BattSample *)heap_caps_calloc(BATT_LOG_N, sizeof(BattSample), MALLOC_CAP_SPIRAM);
   if (!battLog || (lastMs && now - lastMs < 60000)) return;
   const uint32_t span = lastMs ? now - lastMs : 1;
+  // slept%: PM build = real automatic light sleep (exit callback, includes the BLE controller's own wake-ups, so a
+  // connected phone shows less than 100 %); manual path = time inside esp_light_sleep_start().
+  if (pmOn) { napMsTotal = lsUsTotal / 1000; napWakes = lsCount; }
   const uint8_t flags = (touchAsleep ? 1 : 0) | (nightQuiet() ? 2 : 0) | (imuEvents != lastEvents ? 4 : 0);
   BattSample s = {(uint16_t)(now / 60000), (uint16_t)hw.battMv, (uint8_t)hw.battPercent,
                   (uint8_t)min<uint32_t>(100, (napMsTotal - lastNap) * 100 / span), hw.usb, screenOn,
                   (uint16_t)min<uint32_t>(65535, napWakes - lastWakes),
-                  (uint8_t)min<uint32_t>(255, netSyncAttempts() - lastSyncs), (uint8_t)min<uint32_t>(255, screenOnCount - lastOns), flags};
-  lastSyncs = netSyncAttempts(); lastOns = screenOnCount; lastEvents = imuEvents;
+                  (uint8_t)min<uint32_t>(255, bleConnectCount() - lastConns), (uint8_t)min<uint32_t>(255, screenOnCount - lastOns), flags};
+  lastConns = bleConnectCount(); lastOns = screenOnCount; lastEvents = imuEvents;
   lastMs = now; lastNap = napMsTotal; lastWakes = napWakes;
   battLog[battLogHead] = s;
   battLogHead = (battLogHead + 1) % BATT_LOG_N;
   if (battLogN < BATT_LOG_N) battLogN++;
 }
 static void battLogDump() {
-  Serial.printf("[batt] %u samples: minute mV %% slept%% usb screen wakes wifiTries screenOns flags(1 touchOff 2 night 4 motion)\n", battLogN);
+  Serial.printf("[batt] %u samples: minute mV %% slept%% usb screen wakes bleConnects screenOns flags(1 touchOff 2 night 4 motion)\n", battLogN);
   for (uint16_t i = 0; battLog && i < battLogN; i++) {
     const BattSample &s = battLog[(battLogHead + BATT_LOG_N - battLogN + i) % BATT_LOG_N];
-    Serial.printf("[batt] %u %u %u %u %u %u %u %u %u %u\n", s.minute, s.mv, s.pct, s.sleptPct, s.usb, s.screen, s.wakes, s.syncs, s.screenOns, s.flags);
+    Serial.printf("[batt] %u %u %u %u %u %u %u %u %u %u\n", s.minute, s.mv, s.pct, s.sleptPct, s.usb, s.screen, s.wakes, s.bleConns, s.screenOns, s.flags);
   }
 }
 
@@ -682,7 +799,7 @@ static void battLogDump() {
 // minute to /cal.bin on LittleFS, so the discharge curve survives the watch dying. Ends on: Settings row tapped again,
 // power key, USB plugged in, or 48 h of records. A reset/brown-out never resumes it; the file stays until the next start.
 // Filesystem: the default 16 MB table has a 3.4 MB "spiffs"-type data partition nothing else uses; LittleFS mounts it
-// (formatting only that partition on first use). NVS (settings, Wi-Fi) is a separate partition and is never touched.
+// (formatting only that partition on first use). NVS (settings, UTC offset, BLE bonds) is a separate partition and is never touched.
 #define CAL_FILE "/cal.bin"
 #define CAL_MAX_RECORDS 2880   // 48 h
 struct __attribute__((packed)) CalRecord { uint32_t sec; uint16_t mv; uint8_t raw, shown, flags; };   // 9 bytes; flags bit0 charging, bit1 screen on
@@ -767,7 +884,7 @@ static void statsPrint() {
 // Every fresh report pulses the INT line, so a press that brings no new INT pulse and no new
 // coordinates for TOUCH_STALE_MS is stale: treat it as released until the controller reports again.
 #define TOUCH_STALE_MS 150
-static void IRAM_ATTR touchIsr() { touchIntCount++; }
+static void IRAM_ATTR touchIsr() { touchIntCount = touchIntCount + 1; }
 
 static void touchRead(lv_indev_t *, lv_indev_data_t *data) {
   int16_t x[5], y[5];
@@ -811,13 +928,32 @@ static void touchRead(lv_indev_t *, lv_indev_data_t *data) {
 
 static uint32_t tickCb() { return millis(); }
 
+// Serial 'S' (after the Bluetooth lines): power management state.
+static void pmReport() {
+  Serial.printf("[pm] S: PM %s, CPU %u MHz, locks held: cpu %d apb %d awake %d, screen %d usb %d, light sleeps %lu totalling %lu ms, uptime %lu ms\n",
+                pmOn ? "on" : "OFF (manual light sleep path)", (unsigned)getCpuFrequencyMhz(), pmCpuHeld, pmApbHeld, pmNoLsHeld, screenOn, hw.usb,
+                (unsigned long)lsCount, (unsigned long)(lsUsTotal / 1000), (unsigned long)millis());
+  if (!pmOn) return;
+  char *buf = nullptr;
+  size_t sz = 0;
+  FILE *f = open_memstream(&buf, &sz);
+  if (f) {
+    esp_pm_dump_locks(f);
+    fclose(f);
+    if (buf) Serial.write((const uint8_t *)buf, sz);
+    free(buf);
+  }
+}
+
 void setup() {
-  // Internal RAM is scarce (Wi-Fi + TLS need ~90 KB of it): any plain malloc() of 512 B or more goes to
-  // PSRAM first. Code that needs internal/DMA memory asks for it explicitly with heap_caps_malloc().
+  // Internal RAM is scarce (the BLE controller and the display DMA buffers need most of it): any plain malloc() of
+  // 512 B or more goes to PSRAM first. Code that needs internal/DMA memory asks for it explicitly with heap_caps_malloc().
   heap_caps_malloc_extmem_enable(512);
+  loopTaskH = xTaskGetCurrentTaskHandle();
   Serial.begin(115200);
   delay(200);
   Serial.printf("[watch] boot " FW_VERSION " reset reason %d\n", (int)esp_reset_reason());
+  pmInit();
   pinMode(BTN_BOOT, INPUT_PULLUP);
   pinMode(PA_CTRL, OUTPUT);
   digitalWrite(PA_CTRL, LOW);   // speaker amplifier off (it is unused and draws quiescent current)
@@ -852,6 +988,7 @@ void setup() {
 
   netBegin();
   uiBegin();
+  bleBegin();
   hwPoke();
 }
 
@@ -882,6 +1019,7 @@ void loop() {
     }
     uiTimerCheck();
   }
+  bleTick();
   // Raise to wake: sampled at the nap period (100 ms while moving), not on the 100 ms UI tick.
   // The IMU INT2 line toggles on motion/steps: any change means "moving" (also caught while awake on USB).
   static int imuLevel = -1;
@@ -930,6 +1068,15 @@ void loop() {
     if (c == 'K') { calDump(); continue; }   // calibration records as CSV
     if (c == 'P') { imuDebug(); continue; }   // battery log, leaves the screen alone
     if (c == 'W') { walkDump(); continue; }
+    if (c == 'E' || c == 'X' || c == 'Z') { bleDebug(c); continue; }   // Bluetooth test hooks
+    if (c == 'L') {   // light-sleep bench test: 20 s with the screen off and the USB locks lifted
+      Serial.println("[pm] sleep test: 20 s, the USB port disappears; read 'S' afterwards");
+      Serial.flush();
+      lsTestUntil = millis() + 20000;
+      screenSet(false, "sleep test");
+      continue;
+    }
+    if (c == 'S') { bleDebug('S'); pmReport(); continue; }   // link / ANCS / AMS / heap / power status
     if (c == 'N') { nightOff = !nightOff; Serial.printf("[night] mode %s until reset\n", nightOff ? "OFF" : "on"); continue; }
     if (c == 'M') {   // 'M<n>': any-motion threshold byte (U3.5 g), e.g. M2 = 62.5 mg
       uint32_t v = 0, t0 = millis();
@@ -982,6 +1129,7 @@ void loop() {
   const int32_t idleMs = (int32_t)(millis() - lastInteraction);
   uint32_t timeoutMs = cfg.screenTimeoutS * 1000UL;
   if (wokeByRaise && lastInteraction == raiseWokeAt && !onCharger) timeoutMs = RAISE_TIMEOUT_MS;   // untouched raise wake
+  timeoutMs = max<uint32_t>(timeoutMs, uiNotifMinTimeoutMs());   // reading a notification: at least 15 s since the last touch
   if (screenOn && !awakeLocked() && idleMs > (int32_t)timeoutMs) {
     if (!onCharger) screenSet(false, "timeout");
     else if (!uiChargeActive()) uiChargeView(true);
@@ -1007,9 +1155,17 @@ void loop() {
   statLoops++;
   statLoopUs += micros() - loopT0;
   const uint32_t dT0 = micros();
-  touchSleepSet(!screenOn && !hw.usb && nightQuiet());
-  if (!screenOn) {
-    if (!hw.usb && !awakeLocked() && !netNeedsAwake()) lightNap();
+  touchSleepSet(!screenOn && !usbHeld() && nightQuiet());
+  if (pmOn) {
+    // PM locks follow the state: nothing held = the idle task may light-sleep (see pmInit)
+    pmHold(pmNoLs, pmNoLsHeld, screenOn || awakeLocked() || usbHeld() || chargeExitReq);
+    pmHold(pmApb, pmApbHeld, screenOn || awakeLocked() || usbHeld());
+    if (!screenOn) {
+      if (usbHeld() || awakeLocked()) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(30));
+      else pmNap(min(napPeriodMs(), bleNextWorkMs()));
+    } else if (idle > 1) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(min<uint32_t>(idle, 30)));   // BLE data ends it early
+  } else if (!screenOn) {
+    if (!hw.usb && !awakeLocked() && !bleUp()) lightNap();   // a manual sleep would lose the BLE link timing
     else delay(30);
   }
   else if (idle > 1) delay(min<uint32_t>(idle, 30));   // LVGL's next timer bounds it (refresh period 16 ms)

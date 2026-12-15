@@ -10,6 +10,7 @@
 #include <algorithm>
 using std::max;
 using std::min;
+#define constrain(x, lo, hi) ((x) < (lo) ? (lo) : (x) > (hi) ? (hi) : (x))
 
 uint32_t millis();
 uint32_t micros();
