@@ -1097,7 +1097,7 @@ static uint32_t ancsDate(const char *d, size_t n) {
   if (t.tm_year < 125 || t.tm_mon > 11) return 0;
   // days from civil (UTC), no timegm dependency
   const int y = t.tm_year + 1900 - (t.tm_mon < 2);
-  const int era = y / 400, yoe = y - era * 400, mp = (t.tm_mon + 9) % 12;
+  const int era = y / 400, yoe = y - era * 400, mp = (t.tm_mon + 10) % 12;   // tm_mon is 0-based: March -> 0
   const int doy = (153 * mp + 2) / 5 + t.tm_mday - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
   const int64_t days = (int64_t)era * 146097 + doe - 719468;
   const int64_t u = days * 86400 + t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec - net.utcOffset;

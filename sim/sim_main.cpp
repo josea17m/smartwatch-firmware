@@ -130,6 +130,27 @@ static void simSampleNotifs() {
          "P.D.: el domingo comemos todos en casa de los t\xc3\xados, as\xc3\xad que reserva la tarde.", 20);
 }
 
+// Thread samples (replace the store). 'T': others + "José García" with 3 WhatsApp messages. 'G': WhatsApp group "Familia".
+static void simThreadNotifs() {
+  simN = 0;
+  simAdd("com.apple.mobilemail", "Mail", "Factura de diciembre", "Iberdrola", "Su factura de diciembre ya est\xc3\xa1 disponible. Importe: 48,20 \xe2\x82\xac.", 26 * 3600, false);
+  simAdd("com.apple.MobileSMS", "Messages", "Banco Sabadell", "", "Tu c\xc3\xb3""digo de verificaci\xc3\xb3n es 482913. No lo compartas con nadie.", 3 * 3600, false);
+  simAdd("net.whatsapp.WhatsApp", "WhatsApp", "Equipo Piscinas", "Luis", "Ma\xc3\xb1""ana a las 9 estamos en la obra de Pozuelo.", 70 * 60, false);
+  simAdd("net.whatsapp.WhatsApp", "WhatsApp", "Equipo Piscinas", "Marta", "\xc2\xbf""Alguien tiene el presupuesto de la depuradora?", 52 * 60, false);
+  simAdd("net.whatsapp.WhatsApp", "WhatsApp", "Pap\xc3\xa1", "", "Llama cuando puedas, no es urgente.", 9 * 60);
+  simAdd("net.whatsapp.WhatsApp", "WhatsApp", "José García", "", "Hola, \xc2\xbfsigues por Madrid esta semana?", 14 * 60);
+  simAdd("net.whatsapp.WhatsApp", "WhatsApp", " JOSÉ GARCÍA ", "", "Estoy libre el jueves por la tarde. \xc2\xbfQuedamos para tomar un caf\xc3\xa9?", 6 * 60);
+  simAdd("net.whatsapp.WhatsApp", "WhatsApp", "José García", "", "Te dejo la direcci\xc3\xb3n del sitio nuevo, est\xc3\xa1 cerca de Atocha. \xc2\xa1Te va a encantar!", 40);
+}
+static void simGroupNotifs() {
+  simN = 0;
+  simAdd("com.apple.MobileSMS", "Messages", "María López", "", "Nos vemos a las 8 en el restaurante.", 2 * 3600, false);
+  simAdd("net.whatsapp.WhatsApp", "WhatsApp", "Familia", "Mamá", "¿Quién trae el postre el domingo?", 25 * 60);
+  simAdd("net.whatsapp.WhatsApp", "WhatsApp", "Familia", "Tía Carmen", "Yo hago la tarta de queso, como siempre.", 11 * 60);
+  simAdd("net.whatsapp.WhatsApp", "WhatsApp", "Familia", "Mamá", "Yo ya tengo el pan y el vino.", 5 * 60);
+  simAdd("net.whatsapp.WhatsApp", "WhatsApp", "familia", "Tía Carmen", "Llego sobre las dos, no empecéis sin mí.", 20);
+}
+
 static CalEvent calSample[3];
 int calCount() { return 3; }
 const CalEvent *calAt(int i) { return i >= 0 && i < 3 ? &calSample[i] : nullptr; }
@@ -230,6 +251,8 @@ int main(int argc, char **argv) {
       else if (*c == '1') simDrag(233, 200, 233, 200, 1);       // tap
       else if (*c == '2') simDrag(233, 322, 233, 322, 1);       // tap on the stack strip
       else if (*c == '3') simDrag(233, 405, 233, 405, 1);       // tap on the pager pill / low button
+      else if (*c == 'T') simThreadNotifs();                    // thread sample: 3 messages from "José García" + others
+      else if (*c == 'G') simGroupNotifs();                     // thread sample: group chat with 2 senders
       else if (*c == 'Z') notifClear();                         // empty store
       else if (*c == 'x') { simAdd("com.apple.MobileSMS", "Messages", "Ana", "", "Ya llegu\xc3\xa9", 5); }
       else uiDebugCmd(*c);
